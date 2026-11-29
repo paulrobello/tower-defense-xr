@@ -13,7 +13,7 @@ import {
 } from './desktop/bootstrap.ts';
 import { createDesktopCommandStrip } from './desktop/command-strip.ts';
 import { createDesktopControls, type DesktopControls } from './desktop/controls.ts';
-import { createRoomMeshFlightTest } from './mr/flight-collision.ts';
+import { createRoomMeshFlightTest, createRoomMeshFloorHeight } from './mr/flight-collision.ts';
 import {
   createOcclusionController,
   type OcclusionController,
@@ -715,9 +715,11 @@ export function mountApp(container: HTMLElement): AppRuntime {
     }
 
     const aerialSpanBlocked = createRoomMeshFlightTest(roomModel.surfaces);
+    const roomMeshFloorHeight = createRoomMeshFloorHeight(roomModel.surfaces);
     currentNavGraph = buildNavigationGraph({
       roomModel,
       ...(aerialSpanBlocked ? { aerialSpanBlocked } : {}),
+      ...(roomMeshFloorHeight ? { roomMeshFloorHeight } : {}),
       coreAnchor: calibration.coreAnchor,
       portalAnchors: calibration.portalAnchors,
     });

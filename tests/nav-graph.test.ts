@@ -2,8 +2,9 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Matrix4 } from 'three';
 import { describe, expect, it } from 'vitest';
+import { CORE_SHIELD_RADIUS_M } from '../src/content/waves.ts';
 import { createRng } from '../src/core/prng.ts';
-import { createRoomMeshFlightTest } from '../src/mr/flight-collision.ts';
+import { createRoomMeshFlightTest, createRoomMeshFloorHeight } from '../src/mr/flight-collision.ts';
 import { createVirtualRoomModel } from '../src/mr/virtual-room.ts';
 import {
   buildNavigationGraph,
@@ -84,6 +85,116 @@ describe('P2-T1 Hybrid 3D Room Navigation Graph (src/nav/graph.ts)', () => {
     expect(source).not.toMatch(/from\s+['"]three['"]/);
     expect(source).not.toMatch(/import\s*\(\s*['"]three['"]\s*\)/);
     expect(source).not.toMatch(/THREE\./);
+  });
+
+  it('lands above overlapping lower floor scans for wall and ceiling portals', () => {
+    const floor = makeRectNavSurface({
+      id: 'floor-plane',
+      kind: 'floor',
+      center: { x: 0, y: -0.08, z: 0 },
+      normal: { x: 0, y: 1, z: 0 },
+      width: 5.2,
+      depth: 4.8,
+    });
+    const higherFloor = makeRectNavSurface({
+      id: 'floor-support',
+      kind: 'floor',
+      center: { ...floor.center, y: 0.04 },
+      normal: floor.normal,
+      width: 5.2,
+      depth: 4.8,
+    });
+    const portals: NavPortalAnchorInput[] = [
+      { id: 'wall', position: { x: 0, y: 1.6, z: -2.4 }, normal: { x: 0, y: 0, z: 1 } },
+      { id: 'ceiling', position: { x: 0, y: 2.8, z: -1.9 }, normal: { x: 0, y: -1, z: 0 } },
+    ];
+    const graph = buildNavigationGraph({
+      surfaces: [floor, higherFloor],
+      coreAnchor: { x: 0, y: 0.04, z: 1.5 },
+      portalAnchors: portals,
+    });
+    for (const portal of portals) {
+      const path = graph.getSurfacePath(portal.id);
+      expect(path).toBeDefined();
+      if (!path) continue;
+      expect(path.landingPosition.y).toBeCloseTo(0.04);
+      const landing = path.waypoints[path.landingWaypointIndex]?.cumulativeDistance ?? 0;
+      for (let d = landing; d <= path.totalLength; d += 0.05) {
+        expect(samplePathAtDistance(path, d).position.y).toBeCloseTo(0.04);
+      }
+    }
+  });
+
+  it('keeps crawling and recovered enemies on the raw room mesh until the Core shield', () => {
+    const floor = makeRectNavSurface({
+      id: 'floor-plane',
+      kind: 'floor',
+      center: { x: 0, y: 0, z: 0 },
+      normal: { x: 0, y: 1, z: 0 },
+      width: 5.2,
+      depth: 4.8,
+    });
+    const meshWorldMatrix = new Matrix4().makeTranslation(0, 0.02, 0);
+    const floorStrip = (startZ: number, endZ: number, startY: number, endY: number): number[] => [
+      -2,
+      startY,
+      startZ,
+      2,
+      startY,
+      startZ,
+      2,
+      endY,
+      endZ,
+      -2,
+      startY,
+      startZ,
+      2,
+      endY,
+      endZ,
+      -2,
+      endY,
+      endZ,
+    ];
+    const meshVertices = new Float32Array([
+      ...floorStrip(-2.4, -1.1, 0.08, 0.08),
+      ...floorStrip(-1.1, 0.1, 0.08, -0.02),
+      ...floorStrip(-2.4, 2.4, 0.48, 0.48), // Furniture in an unlabeled room mesh.
+    ]);
+    const roomMeshFloorHeight = createRoomMeshFloorHeight([
+      {
+        kind: 'other',
+        meshWorldMatrix,
+        meshVertices,
+        meshIndices: Uint32Array.from({ length: meshVertices.length / 3 }, (_, index) => index),
+      },
+    ]);
+    expect(roomMeshFloorHeight).toBeDefined();
+    if (!roomMeshFloorHeight) return;
+    const core = { x: 0, y: 0, z: 1.5 };
+    const graph = buildNavigationGraph({
+      surfaces: [floor],
+      roomMeshFloorHeight,
+      coreAnchor: core,
+      portalAnchors: [
+        { id: 'ceiling', position: { x: 0, y: 2.8, z: -1.9 }, normal: { x: 0, y: -1, z: 0 } },
+      ],
+    });
+    const path = graph.getSurfacePath('ceiling');
+    expect(path).toBeDefined();
+    if (!path) return;
+    expect(path.landingPosition.y).toBeCloseTo(0.1);
+    const recovery = graph.recoverCrawler(path.landingPosition);
+    expect(recovery.usedLeap).toBe(false);
+    for (const route of [path, recovery.path]) {
+      const landing = route.waypoints[route.landingWaypointIndex]?.cumulativeDistance ?? 0;
+      for (let d = landing; d <= route.totalLength; d += 0.025) {
+        const { position } = samplePathAtDistance(route, d);
+        expect(position.y).toBeCloseTo(roomMeshFloorHeight(position, 0), 2);
+      }
+      const end = samplePathAtDistance(route, route.totalLength).position;
+      expect(distanceXZ2D(end, core)).toBeCloseTo(CORE_SHIELD_RADIUS_M, 4);
+      expect(end.y).toBeCloseTo(0, 4);
+    }
   });
 
   it('builds wall and ceiling portal descent splines reaching walkable floor surfaces with climb/drop/floor modes', () => {

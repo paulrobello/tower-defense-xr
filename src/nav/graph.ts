@@ -208,6 +208,8 @@ export type AerialSpanBlocked = (
   leavingPortal: boolean,
 ) => boolean;
 
+export type RoomMeshFloorHeight = (point: Readonly<Point2D>, planeY: number) => number;
+
 export interface BuildNavigationGraphInput {
   /** Room surfaces (floor, table/obstacle footprints, walls, ceiling). Omit if `roomModel` is provided. */
   readonly surfaces?: readonly NavSurfaceInput[];
@@ -235,11 +237,13 @@ export interface BuildNavigationGraphInput {
   /** Precomputed aerial lane indices per portal (default `[-2, -1, 0, 1, 2]`). */
   readonly aerialLaneIndices?: readonly number[];
   readonly aerialSpanBlocked?: AerialSpanBlocked;
+  readonly roomMeshFloorHeight?: RoomMeshFloorHeight;
 }
 
 export interface RoomNavigationGraph {
   readonly revision: number;
   readonly floorY: number;
+  readonly floorHeightAt: (point: Readonly<Point2D>) => number;
   readonly ceilingY: number;
   readonly roomBounds: {
     readonly min: Vec3;
@@ -1048,6 +1052,26 @@ function computeRoomFloorAndBounds(
     min: { x: minX - padXZ, y: minY, z: minZ - padXZ },
     max: { x: maxX + padXZ, y: Math.max(ceilingY, maxY), z: maxZ + padXZ },
     floorPolygonsXZ,
+  };
+}
+
+function createFloorHeightSampler(
+  surfaces: readonly NavSurfaceInput[],
+  fallbackY: number,
+  roomMeshFloorHeight: RoomMeshFloorHeight | undefined,
+): (point: Readonly<Point2D>) => number {
+  const floors = surfaces.filter((surface) => surface.kind === 'floor' && surface.normal.y > 0.65);
+  return (point) => {
+    let planeY = Number.NEGATIVE_INFINITY;
+    for (const floor of floors) {
+      if (!isPointInPolygon2D(point.x, point.z, floor.polygon)) continue;
+      const { normal, center } = floor;
+      const y =
+        center.y - (normal.x * (point.x - center.x) + normal.z * (point.z - center.z)) / normal.y;
+      planeY = Math.max(planeY, y);
+    }
+    if (!Number.isFinite(planeY)) planeY = fallbackY;
+    return roomMeshFloorHeight?.(point, planeY) ?? planeY;
   };
 }
 
@@ -2112,13 +2136,19 @@ function buildCrawlerSurfacePath(params: {
   readonly obstacles: readonly NavObstacle[];
   readonly ceilingY: number;
   readonly clearanceM: number;
+  readonly floorHeightAt: RoomNavigationGraph['floorHeightAt'];
 }): NavigationPath {
-  const { portal, corePos, grid, obstacles, ceilingY, clearanceM } = params;
-  const floorY = grid.floorY;
+  const { portal, corePos, grid, obstacles, ceilingY, clearanceM, floorHeightAt } = params;
   const coreXZ: Point2D = { x: corePos.x, z: corePos.z };
 
   const landingXZ = selectPortalLandingXZ(portal, corePos, grid, obstacles, clearanceM);
-  const descentSpecs = buildPortalDescentSpecs(portal, landingXZ, floorY, ceilingY, obstacles);
+  const descentSpecs = buildPortalDescentSpecs(
+    portal,
+    landingXZ,
+    floorHeightAt(landingXZ),
+    ceilingY,
+    obstacles,
+  );
   const landingSpecIndex = descentSpecs.length - 1;
 
   const floorWaypointsXZ = findCollisionFreeFloorPath2D(
@@ -2135,7 +2165,7 @@ function buildCrawlerSurfacePath(params: {
     for (let i = 1; i < floorWaypointsXZ.length; i += 1) {
       const wp = floorWaypointsXZ[i] as Point2D;
       allSpecs.push({
-        position: { x: wp.x, y: floorY, z: wp.z },
+        position: { ...wp, y: floorHeightAt(wp) },
         normal: UP_NORMAL,
         locomotionMode: 'floor',
       });
@@ -2151,8 +2181,8 @@ function buildCrawlerSurfacePath(params: {
       clearanceM,
     );
     const bridgeSpecs = buildLeapBridgeSpecs(
-      { x: landingXZ.x, y: floorY, z: landingXZ.z },
-      { x: bridgeTargetXZ.x, y: floorY, z: bridgeTargetXZ.z },
+      { ...landingXZ, y: floorHeightAt(landingXZ) },
+      { ...bridgeTargetXZ, y: floorHeightAt(bridgeTargetXZ) },
       obstacles,
     );
     for (let i = 1; i < bridgeSpecs.length; i += 1) {
@@ -2168,7 +2198,7 @@ function buildCrawlerSurfacePath(params: {
     for (let i = 1; i < tailFloorXZ.length; i += 1) {
       const wp = tailFloorXZ[i] as Point2D;
       allSpecs.push({
-        position: { x: wp.x, y: floorY, z: wp.z },
+        position: { ...wp, y: floorHeightAt(wp) },
         normal: UP_NORMAL,
         locomotionMode: 'floor',
       });
@@ -2182,9 +2212,43 @@ function buildCrawlerSurfacePath(params: {
     portalId: portal.id,
     layer: 'surface',
     laneIndex: 0,
-    specs: allSpecs,
+    specs: sampleCrawlerFloorSpans(allSpecs, floorHeightAt),
     landingSpecIndex,
   });
+}
+
+function sampleCrawlerFloorSpans(
+  specs: readonly RawWaypointSpec[],
+  floorHeightAt: RoomNavigationGraph['floorHeightAt'],
+): RawWaypointSpec[] {
+  const sampled: RawWaypointSpec[] = [];
+  for (const [index, spec] of specs.entries()) {
+    const previous = specs[index - 1];
+    if (previous?.locomotionMode !== 'floor' || spec.locomotionMode !== 'floor') {
+      sampled.push(spec);
+      continue;
+    }
+
+    const { position } = spec;
+    const endFloorY = floorHeightAt(position);
+    const endY = Math.max(endFloorY, position.y);
+    // A flattened XZ route can cross a raised section between equally low endpoints.
+    // Sample it once when the route is built, keeping flat spans compact.
+    const steps = Math.ceil(distanceXZ2D(previous.position, position) / 0.08);
+    const intermediate: RawWaypointSpec[] = [];
+    let followsTerrain = false;
+    for (let i = 1; i < steps; i += 1) {
+      const t = i / steps;
+      const point = lerpVec3(previous.position, position, t);
+      const y = floorHeightAt(point) + (endY - endFloorY) * t;
+      const linearY = previous.position.y + (endY - previous.position.y) * t;
+      if (Math.abs(y - linearY) > 0.001) followsTerrain = true;
+      intermediate.push({ ...spec, position: { ...point, y } });
+    }
+    if (followsTerrain) sampled.push(...intermediate);
+    sampled.push({ ...spec, position: { ...position, y: endY } });
+  }
+  return sampled;
 }
 
 // ============================================================================
@@ -2563,7 +2627,7 @@ export function recoverStuckCrawler(
   pos: Readonly<Vec3>,
   graph: RoomNavigationGraph,
 ): StuckRecoveryResult {
-  const { grid, obstacles, corePosition, obstacleClearanceM, floorY } = graph;
+  const { grid, obstacles, corePosition, obstacleClearanceM, floorHeightAt } = graph;
   const startPos = cloneVec3(pos);
   const startXZ: Point2D = { x: startPos.x, z: startPos.z };
   const coreXZ: Point2D = { x: corePosition.x, z: corePosition.z };
@@ -2574,7 +2638,7 @@ export function recoverStuckCrawler(
     startPos.z >= grid.minZ &&
     startPos.z <= grid.maxZ;
   const clearAtStart = isPointClearOfObstacles(startPos.x, startPos.z, obstacles, 0.02);
-  const onFloor = Math.abs(startPos.y - floorY) <= 0.15;
+  const onFloor = Math.abs(startPos.y - floorHeightAt(startXZ)) <= 0.15;
 
   // Attempt a direct obstacle-free 2D floor re-path if the crawler is already on open connected floor
   if (inBounds && clearAtStart && onFloor) {
@@ -2587,7 +2651,7 @@ export function recoverStuckCrawler(
     );
     if (directFloorXZ && directFloorXZ.length >= 2) {
       const specs: RawWaypointSpec[] = directFloorXZ.map((pt) => ({
-        position: { x: pt.x, y: floorY, z: pt.z },
+        position: { ...pt, y: floorHeightAt(pt) },
         normal: UP_NORMAL,
         locomotionMode: 'floor',
       }));
@@ -2597,7 +2661,7 @@ export function recoverStuckCrawler(
         portalId: 'recovery',
         layer: 'surface',
         laneIndex: 0,
-        specs,
+        specs: sampleCrawlerFloorSpans(specs, floorHeightAt),
         landingSpecIndex: 0,
       });
       const nextWp = basePath.waypoints[1] ?? basePath.waypoints[0];
@@ -2623,7 +2687,7 @@ export function recoverStuckCrawler(
     obstacles,
     obstacleClearanceM,
   );
-  const targetWaypoint: Vec3 = { x: targetXZ.x, y: floorY, z: targetXZ.z };
+  const targetWaypoint: Vec3 = { ...targetXZ, y: floorHeightAt(targetXZ) };
 
   const bridgeSpecs = buildLeapBridgeSpecs(startPos, targetWaypoint, obstacles);
   const landingSpecIndex = bridgeSpecs.length - 1;
@@ -2640,7 +2704,7 @@ export function recoverStuckCrawler(
   for (let i = 1; i < tailFloorXZ.length; i += 1) {
     const pt = tailFloorXZ[i] as Point2D;
     allSpecs.push({
-      position: { x: pt.x, y: floorY, z: pt.z },
+      position: { ...pt, y: floorHeightAt(pt) },
       normal: UP_NORMAL,
       locomotionMode: 'floor',
     });
@@ -2652,7 +2716,7 @@ export function recoverStuckCrawler(
     portalId: 'recovery',
     layer: 'surface',
     laneIndex: 0,
-    specs: allSpecs,
+    specs: sampleCrawlerFloorSpans(allSpecs, floorHeightAt),
     landingSpecIndex,
   });
 
@@ -2690,6 +2754,7 @@ export function buildNavigationGraph(input: BuildNavigationGraphInput): RoomNavi
 
   const boundsInfo = computeRoomFloorAndBounds(surfaces, corePos, portals);
   const { floorY, ceilingY } = boundsInfo;
+  const floorHeightAt = createFloorHeightSampler(surfaces, floorY, input.roomMeshFloorHeight);
   const roomBounds = { min: boundsInfo.min, max: boundsInfo.max };
 
   const obstacles = extractFloorObstacles(
@@ -2730,6 +2795,7 @@ export function buildNavigationGraph(input: BuildNavigationGraphInput): RoomNavi
       obstacles,
       ceilingY,
       clearanceM: obstacleClearanceM,
+      floorHeightAt,
     });
 
     const portalLanes: Record<number, NavigationPath> = {};
@@ -2756,6 +2822,7 @@ export function buildNavigationGraph(input: BuildNavigationGraphInput): RoomNavi
   const graph: RoomNavigationGraph = {
     revision,
     floorY,
+    floorHeightAt,
     ceilingY,
     roomBounds,
     corePosition: corePos,

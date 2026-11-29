@@ -1,14 +1,17 @@
 import { Box3, Ray, Triangle, Vector3 } from 'three';
 import { Octree } from 'three/addons/math/Octree.js';
-import type { AerialSpanBlocked } from '../nav/graph.ts';
+import type { AerialSpanBlocked, RoomMeshFloorHeight } from '../nav/graph.ts';
 import type { RoomSurface } from './room-scan.ts';
 
 const PORTAL_EXIT_TOLERANCE_M = 0.015;
+const FLOOR_SCAN_TOLERANCE_M = 0.18;
 
-/** Tests flight spans against the steep faces of scanned meshes, including unlabeled room meshes. */
-export function createRoomMeshFlightTest(
-  surfaces: readonly Pick<RoomSurface, 'meshVertices' | 'meshIndices' | 'meshWorldMatrix'>[],
-): AerialSpanBlocked | undefined {
+type MeshSurface = Pick<RoomSurface, 'meshVertices' | 'meshIndices' | 'meshWorldMatrix'>;
+
+function buildRoomMeshTree(
+  surfaces: readonly MeshSurface[],
+  acceptTriangle: (normal: Vector3, a: Vector3, b: Vector3, c: Vector3) => boolean,
+): Octree | undefined {
   const tree = new Octree();
   const normal = new Vector3();
   for (const surface of surfaces) {
@@ -23,12 +26,21 @@ export function createRoomMeshFlightTest(
       const c = vertices[meshIndices[i + 2] as number];
       if (!a || !b || !c) continue;
       Triangle.getNormal(a, b, c, normal);
-      if (normal.lengthSq() === 0 || Math.abs(normal.y) >= 0.65) continue;
+      if (normal.lengthSq() === 0 || !acceptTriangle(normal, a, b, c)) continue;
       tree.addTriangle(new Triangle(a, b, c));
     }
   }
   if (tree.triangles.length === 0) return undefined;
   tree.build();
+  return tree;
+}
+
+/** Tests flight spans against the steep faces of scanned meshes, including unlabeled room meshes. */
+export function createRoomMeshFlightTest(
+  surfaces: readonly MeshSurface[],
+): AerialSpanBlocked | undefined {
+  const tree = buildRoomMeshTree(surfaces, (normal) => Math.abs(normal.y) < 0.65);
+  if (!tree) return undefined;
 
   const ray = new Ray();
   const endpoint = new Vector3();
@@ -53,5 +65,50 @@ export function createRoomMeshFlightTest(
       const distance = ray.origin.distanceTo(hit);
       return distance >= tolerance && distance <= length + 1e-6;
     });
+  };
+}
+
+/** Finds nearby floor triangles in the same raw mesh coordinates used for occlusion. */
+export function createRoomMeshFloorHeight(
+  surfaces: readonly (MeshSurface &
+    Pick<RoomSurface, 'kind'> &
+    Partial<Pick<RoomSurface, 'bounds'>>)[],
+): RoomMeshFloorHeight | undefined {
+  const floorMeshes = surfaces.filter(({ kind }) => kind === 'floor' || kind === 'other');
+  let minFloorY = 0;
+  let maxFloorY = 0;
+  for (const { kind, bounds } of floorMeshes) {
+    if (kind !== 'floor' || !bounds) continue;
+    minFloorY = Math.min(minFloorY, bounds.min.y);
+    maxFloorY = Math.max(maxFloorY, bounds.max.y);
+  }
+  const tree = buildRoomMeshTree(
+    floorMeshes,
+    (normal, a, b, c) =>
+      Math.abs(normal.y) >= 0.85 &&
+      Math.max(a.y, b.y, c.y) >= minFloorY &&
+      Math.min(a.y, b.y, c.y) <= maxFloorY + FLOOR_SCAN_TOLERANCE_M,
+  );
+  if (!tree) return undefined;
+
+  const ray = new Ray(new Vector3(), new Vector3(0, -1, 0));
+  const bounds = new Box3();
+  const hit = new Vector3();
+  const candidates: Triangle[] = [];
+  return ({ x, z }, planeY) => {
+    // A short probe keeps raised furniture in unlabeled room meshes out of the floor route.
+    ray.origin.set(x, planeY + FLOOR_SCAN_TOLERANCE_M, z);
+    bounds.max.copy(ray.origin);
+    bounds.min.set(x, planeY, z);
+    candidates.length = 0;
+    tree.getBoxTriangles(bounds, candidates);
+
+    let floorY = planeY;
+    for (const triangle of candidates) {
+      if (ray.intersectTriangle(triangle.a, triangle.b, triangle.c, false, hit)) {
+        floorY = Math.max(floorY, hit.y);
+      }
+    }
+    return floorY;
   };
 }
