@@ -559,6 +559,7 @@ export function createSceneLights(): THREE.Group {
 }
 
 export type FrameCallback = (deltaSeconds: number, timeMs: number, frame?: XRFrame) => void;
+type AfterRenderCallback = (timeMs: number, renderSubmitMs: number) => void;
 export type ShellMode = 'launch' | 'desktop' | 'xr';
 
 export interface DesktopShellOptions {
@@ -585,6 +586,7 @@ export interface DesktopShell {
   readonly mode: ShellMode;
   /** Registers a per-frame callback (desktop and XR). Returns the unregister function. */
   onFrame(callback: FrameCallback): () => void;
+  onAfterRender(callback: AfterRenderCallback): () => void;
   dispose(): void;
 }
 
@@ -772,6 +774,7 @@ export function createDesktopShell(options: DesktopShellOptions): DesktopShell {
   ];
 
   const frameCallbacks = new Set<FrameCallback>();
+  const afterRenderCallbacks = new Set<AfterRenderCallback>();
   let lastTime: number | null = null;
   renderer.setAnimationLoop((time, frame) => {
     const delta = lastTime === null ? 0 : Math.min(0.1, Math.max(0, (time - lastTime) / 1000));
@@ -780,7 +783,11 @@ export function createDesktopShell(options: DesktopShellOptions): DesktopShell {
     else if (controls.enabled) controls.update();
     core.rotation.y += delta * 0.6;
     for (const callback of [...frameCallbacks]) callback(delta, time, frame);
+    const measureRender = renderer.xr.isPresenting && afterRenderCallbacks.size > 0;
+    const renderStart = measureRender ? performance.now() : 0;
     renderer.render(scene, camera);
+    const renderSubmitMs = measureRender ? performance.now() - renderStart : 0;
+    for (const callback of afterRenderCallbacks) callback(time, renderSubmitMs);
   });
 
   const onResize = (): void => resize();
@@ -807,6 +814,10 @@ export function createDesktopShell(options: DesktopShellOptions): DesktopShell {
         frameCallbacks.delete(callback);
       };
     },
+    onAfterRender(callback) {
+      afterRenderCallbacks.add(callback);
+      return () => afterRenderCallbacks.delete(callback);
+    },
     dispose() {
       if (disposed) return;
       disposed = true;
@@ -815,6 +826,7 @@ export function createDesktopShell(options: DesktopShellOptions): DesktopShell {
       for (const unsubscribe of unsubscribers) unsubscribe();
       unsubscribeXr();
       frameCallbacks.clear();
+      afterRenderCallbacks.clear();
       void xr.exit();
       xr.dispose();
       overlay.dispose();

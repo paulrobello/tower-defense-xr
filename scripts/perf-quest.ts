@@ -3,6 +3,7 @@
  *
  * Reads the stored or live perf trace from Quest Browser over `adb forward` CDP
  * (scoped strictly to the Rift Bastion origin) and parses Quest `VrApi` logcat lines.
+ * XR diagnostics record automatically. Exit immersive mode and leave the game tab open for pickup.
  *
  * Usage:
  *   bun scripts/perf-quest.ts                       # forward, read, print, save
@@ -345,7 +346,7 @@ async function readCaptureFromTarget(
 
   if (!result?.trace) {
     throw new Error(
-      `No Rift Bastion perf trace found on ${target.url}. Enable Show FPS or open ?perf first.`,
+      `No Rift Bastion perf trace found on ${target.url}. Open the game and play in mixed reality first.`,
     );
   }
 
@@ -520,9 +521,35 @@ async function main(): Promise<void> {
         console.log(
           `Minimum ${minFps} app FPS; ${belowFloor} complete seconds below the ${PERF_FLOOR_FPS} FPS floor.`,
         );
+        const slowest = xrSeconds
+          .filter((row) => row.xrDiagnostic && row.fps < (row.reportedHz ?? row.requestedHz) - 2)
+          .sort((a, b) => a.fps - b.fps || b.worstMs - a.worstMs)
+          .slice(0, 6)
+          .flatMap((row) => {
+            const diagnostic = row.xrDiagnostic;
+            if (!diagnostic) return [];
+            const { maxCpuMs, workload } = diagnostic;
+            return [
+              {
+                wave: workload.wave,
+                fps: row.fps,
+                worstFrameMs: row.worstMs,
+                scanMaxMs: maxCpuMs.roomScan,
+                geometryMaxMs: maxCpuMs.roomGeometry,
+                depthMaxMs: maxCpuMs.depth,
+                simMaxMs: maxCpuMs.simulation,
+                sceneMaxMs: maxCpuMs.scene,
+                renderSubmitMaxMs: maxCpuMs.renderSubmit,
+                meshTriangles: workload.room.meshTriangles,
+                roomUpdates: diagnostic.roomUpdates,
+                enemies: workload.enemies,
+              },
+            ];
+          });
+        if (slowest.length > 0) console.table(slowest);
       } else {
         console.log(
-          'No complete 1-second buckets for this build yet. Enable Show FPS (or ?perf) and play in MR.',
+          'No complete 1-second buckets for this build yet. Play in mixed reality to record a trace.',
         );
       }
 

@@ -42,6 +42,7 @@ import { createPerfHud } from '../src/perf/hud';
 import {
   computePerfFloorStats,
   createPerfRecorder,
+  emptyXrCpuMs,
   importPerfTrace,
   PERF_FLOOR_FPS,
   PERF_STORAGE_KEY,
@@ -108,6 +109,64 @@ describe('perf/recorder', () => {
     expect(snap.stats.secondsBelowFloor).toBe(0);
     expect(snap.stats.zeroFrameSeconds).toBe(0);
     expect(snap.hitches).toHaveLength(0);
+  });
+
+  it('aggregates XR stage costs and persists room and wave load across session exit and reload', () => {
+    const recorder = createPerfRecorder({ build: 'abc123' });
+    const workload = {
+      room: { planes: 6, meshes: 2, meshTriangles: 24_000, widthM: 10, depthM: 8 },
+      occlusionMode: 'room-mesh',
+      depthSource: 'none',
+      occluders: 4,
+      wave: 7,
+      enemies: 12,
+      turrets: 3,
+      projectiles: 5,
+      portals: 2,
+    };
+    const ctx = makeContext();
+    const cpuMs = emptyXrCpuMs();
+    cpuMs.roomScan = 1;
+    cpuMs.roomGeometry = 0.5;
+    cpuMs.renderSubmit = 2;
+    recorder.recordFrame(0, ctx, 140, 180_000, { cpuMs, workload, roomUpdates: 1, simTicks: 1 });
+    cpuMs.roomScan = 5;
+    cpuMs.roomGeometry = 3;
+    recorder.recordFrame(500, ctx, 142, 180_001, {
+      cpuMs,
+      workload,
+      roomUpdates: 2,
+      simTicks: 4,
+    });
+    cpuMs.roomScan = 30;
+    const completed = recorder.recordFrame(1000, ctx, 180, 200_000, {
+      cpuMs,
+      workload,
+      roomUpdates: 0,
+      simTicks: 2,
+    });
+    expect(completed[0]?.xrDiagnostic).toMatchObject({
+      frames: 2,
+      meanCpuMs: { roomScan: 3, roomGeometry: 1.75, renderSubmit: 2 },
+      maxCpuMs: { roomScan: 5, roomGeometry: 3 },
+      roomUpdates: 3,
+      simTicks: 5,
+      workload,
+    });
+    recorder.onXrSessionEnd(1010);
+    const reloaded = createPerfRecorder({ build: 'abc123' });
+    const imported = importPerfTrace(reloaded.exportJson());
+    expect(imported.seconds[0]?.xrDiagnostic).toEqual(completed[0]?.xrDiagnostic);
+    expect(imported.partialSeconds[0]?.xrDiagnostic?.maxCpuMs.roomScan).toBe(30);
+    reloaded.recordFrame(1200, makeContext({ mode: 'desktop' }), 20, 150, {
+      cpuMs,
+      workload,
+      roomUpdates: 0,
+      simTicks: 0,
+    });
+    expect(reloaded.snapshot().current?.xrDiagnostic).toBeUndefined();
+    recorder.dispose();
+    reloaded.dispose();
   });
 
   it('captures injected stalls, hitches, and exact 50 fps floor boundary counting', () => {

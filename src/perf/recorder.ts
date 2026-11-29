@@ -16,6 +16,54 @@ export const DEFAULT_RETENTION_LIMITS = Object.freeze({
 
 export type PerfMode = 'desktop' | 'xr';
 
+export const XR_CPU_STAGES = [
+  'update',
+  'roomScan',
+  'roomGeometry',
+  'depth',
+  'simulation',
+  'scene',
+  'renderSubmit',
+] as const;
+
+export type XrCpuMs = Record<(typeof XR_CPU_STAGES)[number], number>;
+
+export interface XrRoomWorkload {
+  readonly planes: number;
+  readonly meshes: number;
+  readonly meshTriangles: number;
+  readonly widthM: number | null;
+  readonly depthM: number | null;
+}
+
+export interface XrFrameWorkload {
+  readonly room: XrRoomWorkload;
+  readonly occlusionMode: string;
+  readonly depthSource: string;
+  readonly occluders: number;
+  readonly wave: number;
+  readonly enemies: number;
+  readonly turrets: number;
+  readonly projectiles: number;
+  readonly portals: number;
+}
+
+export interface XrFrameDiagnostic {
+  readonly cpuMs: XrCpuMs;
+  readonly workload: XrFrameWorkload;
+  readonly roomUpdates: number;
+  readonly simTicks: number;
+}
+
+export interface XrSecondDiagnostic {
+  readonly frames: number;
+  readonly meanCpuMs: Readonly<XrCpuMs>;
+  readonly maxCpuMs: Readonly<XrCpuMs>;
+  readonly roomUpdates: number;
+  readonly simTicks: number;
+  readonly workload: XrFrameWorkload;
+}
+
 export type PerfEventKind =
   | 'grab'
   | 'wave-start'
@@ -67,6 +115,7 @@ export interface FrameBucket {
   readonly triangles: number;
   readonly maxDraws: number;
   readonly maxTriangles: number;
+  readonly xrDiagnostic?: XrSecondDiagnostic;
   readonly endReason?: string;
 }
 
@@ -164,6 +213,7 @@ export interface PerfRecorder {
     ctx: PerfContext,
     draws: number,
     triangles: number,
+    diagnostic?: XrFrameDiagnostic,
   ): readonly FrameBucket[];
   /**
    * Ends the current timing segment (e.g., on visibility loss or XR session entry/exit).
@@ -203,6 +253,66 @@ interface ActiveBucket {
   maxTriangles: number;
   ctx: PerfContext;
   mixedSettings: boolean;
+  xrDiagnostic?: {
+    frames: number;
+    totalCpuMs: XrCpuMs;
+    maxCpuMs: XrCpuMs;
+    roomUpdates: number;
+    simTicks: number;
+    workload: XrFrameWorkload;
+  };
+}
+
+export function emptyXrCpuMs(): XrCpuMs {
+  return {
+    update: 0,
+    roomScan: 0,
+    roomGeometry: 0,
+    depth: 0,
+    simulation: 0,
+    scene: 0,
+    renderSubmit: 0,
+  };
+}
+
+function accumulateXrDiagnostics(bucket: ActiveBucket, sample: XrFrameDiagnostic): void {
+  bucket.xrDiagnostic ??= {
+    frames: 0,
+    totalCpuMs: emptyXrCpuMs(),
+    maxCpuMs: emptyXrCpuMs(),
+    roomUpdates: 0,
+    simTicks: 0,
+    workload: sample.workload,
+  };
+  const totals = bucket.xrDiagnostic;
+  totals.frames += 1;
+  totals.roomUpdates += sample.roomUpdates;
+  totals.simTicks += sample.simTicks;
+  totals.workload = sample.workload;
+  for (const stage of XR_CPU_STAGES) {
+    const ms = sample.cpuMs[stage];
+    totals.totalCpuMs[stage] += ms;
+    totals.maxCpuMs[stage] = Math.max(totals.maxCpuMs[stage], ms);
+  }
+}
+
+function summarizeXrDiagnostics(
+  bucket: NonNullable<ActiveBucket['xrDiagnostic']>,
+): XrSecondDiagnostic {
+  const meanCpuMs = emptyXrCpuMs();
+  const maxCpuMs = emptyXrCpuMs();
+  for (const stage of XR_CPU_STAGES) {
+    meanCpuMs[stage] = roundMs(bucket.totalCpuMs[stage] / bucket.frames);
+    maxCpuMs[stage] = roundMs(bucket.maxCpuMs[stage]);
+  }
+  return {
+    frames: bucket.frames,
+    meanCpuMs,
+    maxCpuMs,
+    roomUpdates: bucket.roomUpdates,
+    simTicks: bucket.simTicks,
+    workload: bucket.workload,
+  };
 }
 
 interface StoredTracePayload {
@@ -591,6 +701,7 @@ export function createPerfRecorder(options: PerfRecorderOptions = {}): PerfRecor
       triangles: bucket.frames > 0 ? Math.round(bucket.trianglesSum / bucket.frames) : 0,
       maxDraws: bucket.maxDraws,
       maxTriangles: bucket.maxTriangles,
+      ...(bucket.xrDiagnostic ? { xrDiagnostic: summarizeXrDiagnostics(bucket.xrDiagnostic) } : {}),
       ...(endReason !== undefined ? { endReason } : {}),
     };
   };
@@ -801,7 +912,7 @@ export function createPerfRecorder(options: PerfRecorderOptions = {}): PerfRecor
     sessionId,
     storageKey,
     floorFps,
-    recordFrame(timeMs, ctx, draws, triangles) {
+    recordFrame(timeMs, ctx, draws, triangles, diagnostic) {
       if (disposed || !Number.isFinite(timeMs)) return [];
       const cleanDraws = sanitizeCount(draws);
       const cleanTriangles = sanitizeCount(triangles);
@@ -827,6 +938,7 @@ export function createPerfRecorder(options: PerfRecorderOptions = {}): PerfRecor
           ctx,
           mixedSettings: false,
         };
+        if (ctx.mode === 'xr' && diagnostic) accumulateXrDiagnostics(activeBucket, diagnostic);
         return [];
       }
 
@@ -877,6 +989,7 @@ export function createPerfRecorder(options: PerfRecorderOptions = {}): PerfRecor
       if (cleanTriangles > activeBucket.maxTriangles) activeBucket.maxTriangles = cleanTriangles;
       activeBucket.lastMs = timeMs;
       activeBucket.intervals.push(dt);
+      if (ctx.mode === 'xr' && diagnostic) accumulateXrDiagnostics(activeBucket, diagnostic);
 
       const budgetHz =
         ctx.reportedHz ?? (ctx.mode === 'desktop' ? DEFAULT_TARGET_HZ : ctx.requestedHz);

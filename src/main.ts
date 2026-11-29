@@ -25,7 +25,14 @@ import { createShadowCatcherManager, type ShadowCatcherManager } from './mr/shad
 import { createVirtualRoomSurfaces } from './mr/virtual-room.ts';
 import { buildNavigationGraph, type RoomNavigationGraph } from './nav/graph.ts';
 import { createPerfHud, type PerfHud } from './perf/hud.ts';
-import { createPerfRecorder, type PerfRecorder } from './perf/recorder.ts';
+import {
+  createPerfRecorder,
+  emptyXrCpuMs,
+  type PerfRecorder,
+  XR_CPU_STAGES,
+  type XrFrameDiagnostic,
+  type XrRoomWorkload,
+} from './perf/recorder.ts';
 import { createPersistStore, type PersistStore } from './persist/store.ts';
 import { createRuntimeAssetLibrary, type RuntimeAssetLibrary } from './render/asset-loader.ts';
 import { type BlockoutRenderer, createBlockoutRenderer } from './render/blockouts.ts';
@@ -44,6 +51,7 @@ import {
 } from './settings/store.ts';
 import {
   type CombatSimulation,
+  type CombatSimulationState,
   createCombatSimulation,
   type DebugJumpToWaveOptions,
   type DebugSpawnEnemyOptions,
@@ -138,6 +146,34 @@ function toOcclusionSurfaces(surfaces: readonly RoomSurface[]): OcclusionSurface
     ...(s.meshIndices ? { indices: s.meshIndices } : {}),
     bounds: s.bounds,
   }));
+}
+
+function summarizeRoomWorkload(surfaces: readonly RoomSurface[]): XrRoomWorkload {
+  let planes = 0;
+  let meshes = 0;
+  let meshTriangles = 0;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  for (const surface of surfaces) {
+    if (surface.source === 'plane') planes += 1;
+    if (surface.source === 'mesh') {
+      meshes += 1;
+      meshTriangles += Math.floor((surface.meshIndices?.length ?? 0) / 3);
+    }
+    minX = Math.min(minX, surface.bounds.min.x);
+    maxX = Math.max(maxX, surface.bounds.max.x);
+    minZ = Math.min(minZ, surface.bounds.min.z);
+    maxZ = Math.max(maxZ, surface.bounds.max.z);
+  }
+  return {
+    planes,
+    meshes,
+    meshTriangles,
+    widthM: Number.isFinite(maxX - minX) ? Math.round((maxX - minX) * 100) / 100 : null,
+    depthM: Number.isFinite(maxZ - minZ) ? Math.round((maxZ - minZ) * 100) / 100 : null,
+  };
 }
 
 function toPortalApertures(portals: readonly PortalAnchor[]): PortalAperture[] {
@@ -267,6 +303,9 @@ export function mountApp(container: HTMLElement): AppRuntime {
         : 'dev';
 
   const perfRecorder = createPerfRecorder({ build: buildId });
+  const xrCpuMs = emptyXrCpuMs();
+  let xrDiagnostic: XrFrameDiagnostic | undefined;
+  let roomGeometryMs = 0;
   const perfHud = createPerfHud(perfRecorder, settings, {
     container,
     initialMode: 'desktop',
@@ -341,10 +380,12 @@ export function mountApp(container: HTMLElement): AppRuntime {
   };
 
   const syncRoomGeometryToMr = (surfaces: readonly RoomSurface[]): void => {
+    const started = shell.xr.presenting ? performance.now() : null;
     lighting.syncRoomSurfaces(surfaces);
     const occlusionSurfaces = toOcclusionSurfaces(surfaces);
     syncRoomOccluders(occlusionSurfaces);
     shadowCatchers.sync(occlusionSurfaces);
+    if (started !== null) roomGeometryMs += performance.now() - started;
   };
   syncRoomGeometryToMr(roomModel.surfaces);
 
@@ -714,6 +755,7 @@ export function mountApp(container: HTMLElement): AppRuntime {
       isSyncingTurretAction = false;
     }
 
+    const navStarted = shell.xr.presenting ? performance.now() : null;
     const aerialSpanBlocked = createRoomMeshFlightTest(roomModel.surfaces);
     const roomMeshFloorHeight = createRoomMeshFloorHeight(roomModel.surfaces);
     currentNavGraph = buildNavigationGraph({
@@ -723,6 +765,13 @@ export function mountApp(container: HTMLElement): AppRuntime {
       coreAnchor: calibration.coreAnchor,
       portalAnchors: calibration.portalAnchors,
     });
+    if (navStarted !== null) {
+      const grid = currentNavGraph.grid;
+      perfRecorder.mark(
+        'navigation-build',
+        `${(performance.now() - navStarted).toFixed(2)}ms grid ${grid.cols}x${grid.rows} portals ${currentNavGraph.portals.length}`,
+      );
+    }
     syncedPortalSignature = portalAnchorSignature(calibration.portalAnchors);
     occlusion.setPortals(toPortalApertures(calibration.portalAnchors));
     syncRoomGeometryToMr(roomModel.surfaces);
@@ -1109,17 +1158,26 @@ export function mountApp(container: HTMLElement): AppRuntime {
     perfRecorder.onVisibilityChange(isVisible);
     audio.setVisibility(isVisible);
   };
+  const onPageHide = (): void => {
+    perfRecorder.endSegment('page-hide');
+  };
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
   }
 
+  let diagnosticRevision = roomModel.revision;
+  let roomWorkload = summarizeRoomWorkload(roomModel.surfaces);
   const unsubFrame = shell.onFrame((dt, timeMs, frame) => {
-    const cur = settings.get();
-    const xrState = shell.xr.state;
-    const mode = xrState.presenting ? 'xr' : 'desktop';
-    const activeCamera: THREE.Camera = xrState.presenting
-      ? shell.renderer.xr.getCamera()
-      : shell.camera;
+    const captureXr = shell.xr.presenting;
+    const updateStarted = captureXr ? performance.now() : 0;
+    xrDiagnostic = undefined;
+    if (captureXr) {
+      for (const stage of XR_CPU_STAGES) xrCpuMs[stage] = 0;
+    }
+    let simTicks = 0;
+    let simWorkload: CombatSimulationState | undefined;
+    const activeCamera: THREE.Camera = captureXr ? shell.renderer.xr.getCamera() : shell.camera;
 
     // 1. Ingest XR spatial surfaces, radial menu, and controller placement
     if (frame && shell.xr.reference) {
@@ -1153,7 +1211,10 @@ export function mountApp(container: HTMLElement): AppRuntime {
         xrSettings.visible || missionOverlay.visible || turretInspector.xrRoot.visible,
       );
 
+      const scanStarted = captureXr ? performance.now() : 0;
       roomModel.updateFromFrame(frame, shell.xr.reference, { nowMs: timeMs, resumeLiveScan: true });
+      const depthStarted = captureXr ? performance.now() : 0;
+      if (captureXr) xrCpuMs.roomScan = depthStarted - scanStarted;
       const xrRenderer = shell.renderer.xr;
       const gpuDepth =
         frame.session.enabledFeatures?.includes('depth-sensing') &&
@@ -1166,6 +1227,7 @@ export function mountApp(container: HTMLElement): AppRuntime {
       occlusion.updateFromXrFrame(frame, shell.xr.reference, {
         glBinding: gpuDepth ? xrRenderer.getBinding() : null,
       });
+      if (captureXr) xrCpuMs.depth = performance.now() - depthStarted;
 
       if (state.phase === 'prep' || state.phase === 'wave' || state.phase === 'intermission') {
         placement.updateFromXrFrame(
@@ -1178,12 +1240,19 @@ export function mountApp(container: HTMLElement): AppRuntime {
     }
 
     // 2. Step deterministic 60 Hz combat simulation & sync visuals + 3D spatial audio
+    const sceneStarted = captureXr ? performance.now() : 0;
     lighting.update(dt);
     audio.updateListener(activeCamera);
     if (state.phase === 'prep' || state.phase === 'wave' || state.phase === 'intermission') {
+      const simStarted = captureXr ? performance.now() : 0;
       const stepRes = currentSim.step(dt);
       const simState = stepRes.state;
       const events = currentSim.drainEvents();
+      if (captureXr) {
+        xrCpuMs.simulation = performance.now() - simStarted;
+        simTicks = stepRes.ticksExecuted;
+        simWorkload = simState;
+      }
       for (const event of events) {
         if (event.type === 'turret-upgraded') {
           const record = placement.getTurret(event.turretId);
@@ -1239,7 +1308,41 @@ export function mountApp(container: HTMLElement): AppRuntime {
       );
     }
 
-    // 3. Record 1-second monotonic performance buckets
+    if (captureXr) {
+      xrCpuMs.scene = Math.max(0, performance.now() - sceneStarted - xrCpuMs.simulation);
+      xrCpuMs.roomGeometry = roomGeometryMs;
+      roomGeometryMs = 0;
+      const roomUpdates = roomModel.revision - diagnosticRevision;
+      if (roomUpdates !== 0) {
+        diagnosticRevision = roomModel.revision;
+        roomWorkload = summarizeRoomWorkload(roomModel.surfaces);
+      }
+      const occ = occlusion.state;
+      xrDiagnostic = {
+        cpuMs: xrCpuMs,
+        roomUpdates: Math.max(0, roomUpdates),
+        simTicks,
+        workload: {
+          room: roomWorkload,
+          occlusionMode: occ.effectiveMode,
+          depthSource: occ.depthSource,
+          occluders: occ.occluderMeshCount,
+          wave: simWorkload?.currentWave ?? 0,
+          enemies: simWorkload?.enemies.length ?? 0,
+          turrets: simWorkload?.turrets.length ?? 0,
+          projectiles: simWorkload?.projectiles.length ?? 0,
+          portals: simWorkload?.activePortals.length ?? 0,
+        },
+      };
+      xrCpuMs.update = performance.now() - updateStarted;
+    }
+  });
+
+  const unsubAfterRender = shell.onAfterRender((timeMs, renderSubmitMs) => {
+    const cur = settings.get();
+    const xrState = shell.xr.state;
+    const mode = xrState.presenting ? 'xr' : 'desktop';
+    if (xrDiagnostic) xrDiagnostic.cpuMs.renderSubmit = renderSubmitMs;
     const info = shell.renderer.info.render;
     perfRecorder.recordFrame(
       timeMs,
@@ -1254,6 +1357,7 @@ export function mountApp(container: HTMLElement): AppRuntime {
       },
       info.calls,
       info.triangles,
+      xrDiagnostic,
     );
     perfHud.update(timeMs);
   });
@@ -1354,6 +1458,7 @@ export function mountApp(container: HTMLElement): AppRuntime {
       if (disposed) return;
       disposed = true;
       unsubFrame();
+      unsubAfterRender();
       unsubXr();
       unsubSettings();
       unsubState();
@@ -1366,6 +1471,7 @@ export function mountApp(container: HTMLElement): AppRuntime {
       for (const fn of unsubBus) fn();
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibility);
+        window.removeEventListener('pagehide', onPageHide);
       }
       commandStrip.dispose();
       desktopControls.dispose();
