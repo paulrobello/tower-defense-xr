@@ -62,7 +62,7 @@
 
     "@oxc-project/types": ["@oxc-project/types@0.156.0", "", {}, "sha512-1Duyg48TdJNdyhEB8Xn1L36bT9Pv6GUtlKjHxOys8xkaF/rQq3XJE+bAurSK/AgIz5mGFsb77cn9Pb20+WCScw=="],
 
-    "@par/xr-workspace": ["@par/xr-workspace@file:../mux-xr/packages/xr-workspace", { "dependencies": { "troika-three-text": "0.54.0" }, "peerDependencies": { "three": "0.187.0" }, "bin": { "xr-workspace-assets": "./stage-assets.ts" } }],
+    "@par/xr-workspace": ["@par/xr-workspace@file:../mux-xr/packages/xr-workspace", { "peerDependencies": { "three": "0.187.0", "troika-three-text": "0.54.0" }, "bin": { "xr-workspace-assets": "./stage-assets.ts" } }],
 
     "@rolldown/binding-android-arm-eabi": ["@rolldown/binding-android-arm-eabi@1.2.19", "", { "os": "android", "cpu": "arm" }, "sha512-e+Ebe0WT+9tbXmNKPIiC8YrWAHYwug3m6i4p3rZGGulfZri1jtI4HslT+OZnFf/OIHowWF71DTlHwXBP2SiA7A=="],
 
