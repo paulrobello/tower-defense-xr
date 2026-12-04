@@ -10,7 +10,7 @@
  *   reports is read back before anyone judges frames against a budget;
  * - one shared, deduplicated entry request with a clearable error state.
  */
-import { createXrSession, type XrSession } from '@par/xr-workspace';
+import { createXrSession, nearestFrameRate, type XrSession } from '@par/xr-workspace';
 import type * as THREE from 'three';
 
 export const XR_MODE: XRSessionMode = 'immersive-ar';
@@ -77,7 +77,10 @@ export interface XrSessionManagerOptions {
   onStart?(session: XRSession): void;
   onEnd?(): void;
   onReset?(): void;
-  /** For tests. Defaults to `navigator.xr`, resolved at call time. */
+  /**
+   * For tests. Defaults to `navigator.xr`, resolved at call time. The function form is called at
+   * every availability check and once at creation for the session requests.
+   */
   xr?: XRSystem | (() => XRSystem | undefined);
 }
 
@@ -139,12 +142,7 @@ export function parseXrUrlOptions(search: string | URLSearchParams): XrUrlOption
 
 /** Picks the supported rate to request: the target if offered, otherwise the nearest offered. */
 export function chooseFrameRate(target: number, supported: readonly number[]): number {
-  if (supported.length === 0) return target;
-  let best = supported[0] as number;
-  for (const rate of supported) {
-    if (Math.abs(rate - target) < Math.abs(best - target)) best = rate;
-  }
-  return best;
+  return nearestFrameRate(target, supported) ?? target;
 }
 
 /** A short, player-facing explanation of a failed XR entry. */
@@ -195,6 +193,7 @@ export function createXrSessionManager(options: XrSessionManagerOptions): XrSess
 
   function setState(patch: Partial<XrManagerState>): void {
     state = { ...state, ...patch };
+    if (disposed) return;
     const snapshot = state;
     for (const listener of [...listeners]) {
       try {
@@ -210,30 +209,6 @@ export function createXrSessionManager(options: XrSessionManagerOptions): XrSess
     if (options.xr) return options.xr;
     return typeof navigator === 'undefined' ? undefined : navigator.xr;
   }
-
-  // Wraps the system so the session request carries the depth-sensing dictionary, which the
-  // workspace session API has no field for. Everything else passes through untouched.
-  const system = {
-    isSessionSupported(mode: XRSessionMode): Promise<boolean> {
-      const base = baseSystem();
-      return base ? base.isSessionSupported(mode) : Promise.resolve(false);
-    },
-    requestSession(mode: XRSessionMode, init?: XRSessionInit): Promise<XRSession> {
-      const base = baseSystem();
-      if (!base) return Promise.reject(new Error(XR_UNAVAILABLE_MESSAGE));
-      const optionalFeatures = init?.optionalFeatures
-        ? Array.from(new Set(init.optionalFeatures)).filter(
-            (feature) => feature !== 'depth-sensing' || depthSensing !== null,
-          )
-        : undefined;
-      const merged: XRSessionInit = {
-        ...init,
-        ...(optionalFeatures ? { optionalFeatures } : {}),
-        ...(depthSensing ? { depthSensing } : {}),
-      };
-      return base.requestSession(mode, merged);
-    },
-  } as unknown as XRSystem;
 
   async function negotiateFrameRate(session: XRSession): Promise<number | null> {
     const supported = session.supportedFrameRates ? Array.from(session.supportedFrameRates) : [];
@@ -257,12 +232,18 @@ export function createXrSessionManager(options: XrSessionManagerOptions): XrSess
     return negotiated;
   }
 
+  // Framebuffer scale and the frame-rate request stay here rather than in the library options:
+  // the scale can change between entries, and the negotiation reports refusals and the settled rate.
+  const optionalFeatures = (options.optionalFeatures ?? AR_OPTIONAL_FEATURES).filter(
+    (feature) => feature !== 'depth-sensing' || depthSensing !== null,
+  );
   const core: XrSession = createXrSession(renderer, {
     mode: XR_MODE,
     referenceSpaces: AR_REFERENCE_SPACES,
-    optionalFeatures: options.optionalFeatures ?? AR_OPTIONAL_FEATURES,
+    optionalFeatures,
+    ...(depthSensing ? { depthSensing } : {}),
     foveation: state.foveation,
-    xr: system,
+    xr: typeof options.xr === 'function' ? options.xr() : options.xr,
     onStart(session) {
       const onFrameRateChange = (): void => {
         if (core.session === session) setState({ negotiatedFrameRate: session.frameRate ?? null });
@@ -274,7 +255,7 @@ export function createXrSessionManager(options: XrSessionManagerOptions): XrSess
         presenting: true,
         error: null,
         appliedFramebufferScale: state.framebufferScale,
-        enabledFeatures: session.enabledFeatures ? [...session.enabledFeatures] : [],
+        enabledFeatures: [...core.features],
       });
       negotiation = negotiateFrameRate(session);
       options.onStart?.(session);

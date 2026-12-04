@@ -243,6 +243,25 @@ describe('XR session manager entry', () => {
     });
   });
 
+  it('ends an active session once on dispose without notifying subscribers', async () => {
+    const harness = createHarness();
+    const onEnd = vi.fn();
+    const xr = manager(harness, { onEnd });
+    await xr.enter();
+    await xr.frameRateNegotiation;
+    const listener = vi.fn();
+    xr.subscribe(listener);
+    expect(() => xr.dispose()).not.toThrow();
+    expect(onEnd).toHaveBeenCalledTimes(1);
+    expect(harness.sessions[0]?.end).toHaveBeenCalledTimes(1);
+    expect(listener).not.toHaveBeenCalled();
+    expect(xr.presenting).toBe(false);
+    expect(xr.state).toMatchObject({ status: 'idle', presenting: false });
+    await Promise.resolve();
+    xr.dispose();
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
   it('never enters after dispose', async () => {
     const harness = createHarness();
     const xr = manager(harness);

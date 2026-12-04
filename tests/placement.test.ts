@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { OVERLAY_RENDER_ORDER } from '@par/xr-workspace';
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import {
@@ -977,6 +978,15 @@ describe('Surface-relative & Core-relative anchor tracking sync and XR controlle
     const ghostPreview = createTurretGhostPreview();
     ghostPreview.dispose();
     controller.dispose();
+  });
+
+  it('draws the rejection reason label and its text above the ghost', () => {
+    const ghost = createTurretGhostPreview();
+    const text = ghost.reasonLabel.userData.labelTextObject as THREE.Object3D;
+    expect(ghost.reasonLabel.renderOrder).toBeGreaterThanOrEqual(OVERLAY_RENDER_ORDER);
+    expect(text.renderOrder).toBeGreaterThanOrEqual(ghost.reasonLabel.renderOrder);
+    expect(text.position.z).toBeGreaterThan(0);
+    ghost.dispose();
   });
 
   it('keeps rejection reason labels upright and facing the viewer across floor, wall, and ceiling mounts', () => {

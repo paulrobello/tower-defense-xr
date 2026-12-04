@@ -1,4 +1,4 @@
-import { createScalableLabel, updateScalableLabel } from '@par/xr-workspace';
+import { createScalableLabel, setScalableLabelColor, updateScalableLabel } from '@par/xr-workspace';
 import * as THREE from 'three';
 import type { TacticalAtlasResource } from '../ui/tactical-atlas.ts';
 import type { RadialActionId, RadialItemDescriptor } from './radial-controls.ts';
@@ -169,17 +169,15 @@ export function skinRadialMenu(
         updateScalableLabel(wedge.label, name);
         title.position.copy(offset);
       }
-      title.color = item.disabled ? '#9caeb9' : textColor;
+      setScalableLabelColor(wedge.label, item.disabled ? '#9caeb9' : textColor);
       title.sync();
       if (wedge.badge) {
-        const text = wedge.badge.userData.labelTextObject;
         updateScalableLabel(wedge.badge, detail ?? '');
-        text.color = item.disabled
-          ? '#ffb3bd'
-          : item.id === 'turret:priority'
-            ? '#9be5ef'
-            : '#ffd278';
-        text.sync();
+        setScalableLabelColor(
+          wedge.badge,
+          item.disabled ? '#ffb3bd' : item.id === 'turret:priority' ? '#9be5ef' : '#ffd278',
+        );
+        wedge.badge.userData.labelTextObject.sync();
       }
     }
   }
