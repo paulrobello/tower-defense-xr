@@ -1,31 +1,21 @@
-import { type Matrix4, Ray, Triangle, Vector3 } from 'three';
-import { Octree } from 'three/addons/math/Octree.js';
+import { type Matrix4, Ray, type Triangle, Vector3 } from 'three';
 import type { Vec3 } from '../core/action-bus.ts';
 import type { RoomSurface, RoomSurfaceModel } from './room-scan.ts';
+import { createTriangleGrid, type RoomMeshTree } from './triangle-grid.ts';
 
 const localTrees = new WeakMap<
   Float32Array,
-  { indices: Uint32Array; revision: number; tree: Octree }
+  { indices: Uint32Array; revision: number; tree: RoomMeshTree }
 >();
 
 export function getRoomMeshTree(
   vertices: Float32Array,
   indices: Uint32Array,
   revision: number,
-): Octree {
+): RoomMeshTree {
   const cached = localTrees.get(vertices);
   if (cached?.indices === indices && cached.revision === revision) return cached.tree;
-  const points = Array.from({ length: Math.floor(vertices.length / 3) }, (_, i) =>
-    new Vector3().fromArray(vertices, i * 3),
-  );
-  const tree = new Octree();
-  for (let i = 0; i + 2 < indices.length; i += 3) {
-    const a = points[indices[i] as number];
-    const b = points[indices[i + 1] as number];
-    const c = points[indices[i + 2] as number];
-    if (a && b && c) tree.addTriangle(new Triangle(a, b, c));
-  }
-  if (tree.triangles.length > 0) tree.build();
+  const tree = createTriangleGrid(vertices, indices);
   localTrees.set(vertices, { indices, revision, tree });
   return tree;
 }
@@ -33,7 +23,7 @@ export function getRoomMeshTree(
 interface TrackedMesh {
   readonly surface: RoomSurface;
   readonly worldToMesh: Matrix4;
-  readonly tree: Octree;
+  readonly tree: RoomMeshTree;
 }
 
 /** A room-space ray through the tracked triangles, independent of the occlusion rendering mode. */

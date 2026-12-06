@@ -1,7 +1,7 @@
 import { Box3, Ray, Triangle, Vector3 } from 'three';
-import { Octree } from 'three/addons/math/Octree.js';
 import type { AerialSpanBlocked, RoomMeshFloorHeight } from '../nav/graph.ts';
 import type { RoomSurface } from './room-scan.ts';
+import { createTriangleGrid, type RoomMeshTree } from './triangle-grid.ts';
 
 const PORTAL_EXIT_TOLERANCE_M = 0.015;
 const FLOOR_SCAN_TOLERANCE_M = 0.18;
@@ -11,8 +11,8 @@ type MeshSurface = Pick<RoomSurface, 'meshVertices' | 'meshIndices' | 'meshWorld
 function buildRoomMeshTree(
   surfaces: readonly MeshSurface[],
   acceptTriangle: (normal: Vector3, a: Vector3, b: Vector3, c: Vector3) => boolean,
-): Octree | undefined {
-  const tree = new Octree();
+): RoomMeshTree | undefined {
+  const corners: number[] = [];
   const normal = new Vector3();
   for (const surface of surfaces) {
     const { meshVertices, meshIndices, meshWorldMatrix } = surface;
@@ -27,12 +27,15 @@ function buildRoomMeshTree(
       if (!a || !b || !c) continue;
       Triangle.getNormal(a, b, c, normal);
       if (normal.lengthSq() === 0 || !acceptTriangle(normal, a, b, c)) continue;
-      tree.addTriangle(new Triangle(a, b, c));
+      corners.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
     }
   }
-  if (tree.triangles.length === 0) return undefined;
-  tree.build();
-  return tree;
+  if (corners.length === 0) return undefined;
+  const vertexCount = corners.length / 3;
+  return createTriangleGrid(
+    new Float32Array(corners),
+    Uint32Array.from({ length: vertexCount }, (_, index) => index),
+  );
 }
 
 /** Tests flight spans against the steep faces of scanned meshes, including unlabeled room meshes. */
