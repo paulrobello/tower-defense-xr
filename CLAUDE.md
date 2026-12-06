@@ -11,7 +11,7 @@ Room-scale WebXR mixed-reality tactical sci-fi tower defense for Meta Quest 3 (s
 
 ## Stack & Ports
 
-- `three` `0.186.1` (WebGL2, raw `WebXRManager`), `@par/xr-workspace` (`file:../mux-xr/packages/xr-workspace`, pinned SHA in `toolkit-release.json`), `troika-three-text` `0.52.5` (`configureTextBuilder({ useWorker: false })` with local staged fonts).
+- `three` `0.186.1` (WebGL2, raw `WebXRManager`), `@par/xr-workspace` (`file:../mux-xr/packages/xr-workspace`, pinned SHA in `toolkit-release.json`), `troika-three-text` `0.54.0` (`configureTextBuilder({ useWorker: false })` with local staged fonts).
 - `bun` `1.4.4`, `vite` `8.3.5`, `typescript` `7.0.2` (strict), `@biomejs/biome` `2.5.15`, `vitest` `5.0.3`, `playwright` `1.63.0`, `iwer` `2.8.0`.
 - Pure TypeScript simulation under `src/sim/` and `src/nav/` (zero Three.js or WASM dependencies).
 - Reserved ports (`~/.claude/used_ports.md`): `4272` (dev + Quest USB/LAN preview), `4273` (production preview + isolated browser verification).
