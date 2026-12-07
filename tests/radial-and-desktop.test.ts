@@ -614,6 +614,78 @@ describe('XR Radial Controls (Build Wheel, Turret Command Wheel, Grip Suppressio
     placement.dispose();
   });
 
+  it('passes a trigger press on an aimed turret to the world while a panel is modal, and keeps other presses suppressed', () => {
+    const scene = new THREE.Scene();
+    const bus = createActionBus();
+    const roomModel = createVirtualRoomModel();
+    const placement = createTurretPlacementController({
+      roomModel,
+      scene,
+      actionBus: bus,
+      initialCredits: 400,
+      initialActive: false,
+    });
+    const aimed: Array<string | null> = [];
+    const radial = createXrRadialControls({
+      scene,
+      actionBus: bus,
+      placement,
+      isBusy: () => true,
+      onWorldPickWhileModal: (_source, aimedTurretId) => {
+        aimed.push(aimedTurretId);
+        return aimedTurretId !== null;
+      },
+    });
+
+    const right = createFakeController({
+      handedness: 'right',
+      position: new THREE.Vector3(0, 1.4, 0.8),
+      // Pitched down so the aim meets a surface about a metre ahead.
+      quaternion: new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.6, 0, 0)),
+    });
+    const controllers = [right];
+    let t = 1000;
+    let xr = createFakeXrFrame(controllers);
+    radial.update(xr.frame, xr.referenceSpace, t);
+    // The aim meets a horizontal surface about a metre ahead; the turret stands on that point.
+    const aimOrigin = new THREE.Vector3(0, 1.4, 0.8);
+    const aimDirection = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(-0.6, 0, 0));
+    const reach = placement.raycastRoomDistance(aimOrigin, aimDirection);
+    if (reach === null) throw new Error('Expected a room surface under the aim');
+    const placed = placement.placeTurret({
+      kind: 'autocannon',
+      position: {
+        x: aimOrigin.x + aimDirection.x * reach,
+        y: aimOrigin.y + aimDirection.y * reach,
+        z: aimOrigin.z + aimDirection.z * reach,
+      },
+      normal: { x: 0, y: 1, z: 0 },
+      mountProfile: 'surface-clamp',
+    });
+    if (!placed) throw new Error('Expected the aimed turret to be placed');
+
+    // A panel is open and the aim rests on that turret: the press reaches the world and names it.
+    t += 16;
+    xr = createFakeXrFrame(controllers);
+    radial.update(xr.frame, xr.referenceSpace, t, true);
+    expect(radial.shouldSuppressWorldTrigger(right.source)).toBe(true);
+    expect(radial.handleSelectStart(right.source)).toBe(false);
+    expect(radial.handleSelect(right.source)).toBe(false);
+    // The host is asked once at the press and once at the release.
+    expect(aimed).toEqual([placed.id, placed.id]);
+
+    // The same open panel with the aim in open space still swallows the press.
+    right.setState({ quaternion: new THREE.Quaternion() });
+    t += 16;
+    xr = createFakeXrFrame(controllers);
+    radial.update(xr.frame, xr.referenceSpace, t, true);
+    expect(radial.handleSelectStart(right.source)).toBe(true);
+    expect(aimed).toEqual([placed.id, placed.id, null]);
+
+    radial.dispose();
+    placement.dispose();
+  });
+
   it('triggers view/recenter after 1.0 s both-stick hold and strictly suppresses it while gripping', () => {
     const scene = new THREE.Scene();
     const bus = createActionBus();

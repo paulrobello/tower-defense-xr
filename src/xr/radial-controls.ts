@@ -144,6 +144,12 @@ export interface XrRadialControlsOptions {
     rayDirection: Readonly<Vec3>,
   ) => RadialTurretTarget | null;
   readonly isBusy?: () => boolean;
+  /**
+   * Decides whether a trigger press that misses every panel reaches the world while a panel is
+   * modal. It receives the placed turret under the aim, so the player can point at another turret
+   * without closing the panel that is open.
+   */
+  readonly onWorldPickWhileModal?: (source: XRInputSource, aimedTurretId: string | null) => boolean;
   readonly getPanels?: () => readonly XrPanelTarget[];
   readonly getMovableWidgets?: () => readonly THREE.Object3D[];
   readonly recenterHoldSec?: number;
@@ -442,6 +448,7 @@ export function createXrRadialControls(options: XrRadialControlsOptions): XrRadi
   const rayActions = new Map<XRInputSource, RadialChoiceId>();
   const rayCells = new Map<XRInputSource, PanelHit>();
   const panelRayHits = new Set<XRInputSource>();
+  const aimedTurrets = new Map<XRInputSource, string | null>();
   let cancelButtonHeld = false;
   const panelPresses = new Map<XRInputSource, PanelHit>();
   const worldPresses = new Map<XRInputSource, (selection: XRInputSourceEvent) => void>();
@@ -532,6 +539,12 @@ export function createXrRadialControls(options: XrRadialControlsOptions): XrRadi
       const panel = hit && targets.find((target) => target.root === hit.root);
       const cell = hit && panel?.cellAt(hit.object);
       if (panel && cell) rayCells.set(source, { panel, cell });
+      if (panelModal) {
+        const turret = hit
+          ? null
+          : (placement?.pickPlacedTurretHit(aimObject.position, direction, roomDistance) ?? null);
+        aimedTurrets.set(source, turret?.record.id ?? null);
+      }
       if (
         hit ||
         !placement?.active ||
@@ -576,6 +589,11 @@ export function createXrRadialControls(options: XrRadialControlsOptions): XrRadi
       hardTurretCap: HARD_TURRET_CAP,
       canLaunchWave: true,
     };
+  }
+
+  // While a panel is modal, only a press the host allows reaches the world.
+  function reachesWorldWhileModal(source: XRInputSource): boolean {
+    return options.onWorldPickWhileModal?.(source, aimedTurrets.get(source) ?? null) ?? false;
   }
 
   function resolveAimedTurret(
@@ -871,6 +889,7 @@ export function createXrRadialControls(options: XrRadialControlsOptions): XrRadi
       panelModal = busy;
       rayCells.clear();
       panelRayHits.clear();
+      aimedTurrets.clear();
 
       const inputSources = [...(frame.session?.inputSources ?? [])];
       const activeSet = new Set<XRInputSource>(inputSources);
@@ -1092,7 +1111,10 @@ export function createXrRadialControls(options: XrRadialControlsOptions): XrRadi
       }
       if (!menu?.root.visible) {
         const hit = rayCells.get(source);
-        if (!hit) return panelModal || panelRayHits.has(source);
+        if (!hit) {
+          if (!panelModal) return panelRayHits.has(source);
+          return !reachesWorldWhileModal(source);
+        }
         panelPresses.set(source, hit);
         return true;
       }
@@ -1141,7 +1163,8 @@ export function createXrRadialControls(options: XrRadialControlsOptions): XrRadi
           panelPress.panel.activate(panelPress.cell);
         return true;
       }
-      if (panelModal || panelRayHits.has(source)) return true;
+      if (panelRayHits.has(source)) return true;
+      if (panelModal && !reachesWorldWhileModal(source)) return true;
 
       if (!menu?.root.visible && (!press || press.generation === 0)) {
         return false;

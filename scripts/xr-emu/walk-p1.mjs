@@ -2112,6 +2112,60 @@ try {
       { selection, sale },
     );
 
+    // With a turret's panel open, pointing at another turret and pulling the trigger moves the
+    // panel to that turret. The panel never has to be closed first.
+    const reselect = await page.evaluate(async () => {
+      const app = window.__riftBastionApp;
+      const { device, frames } = window.__xrEmu;
+      const controls = window.__p1Helpers;
+      const origin = {
+        x: device.position.x + 0.2,
+        y: device.position.y - 0.23,
+        z: device.position.z,
+      };
+      const select = async (turret) => {
+        controls.aimController('right', origin, {
+          x: turret.position.x + turret.normal.x * 0.054,
+          y: turret.position.y + turret.normal.y * 0.054,
+          z: turret.position.z + turret.normal.z * 0.054,
+        });
+        await frames(3);
+        await controls.pressButton('right', 'trigger', 2, 3);
+        await frames(3);
+      };
+      const attempts = [];
+      const placed = app.placement.placedTurrets;
+      for (const [first, second] of [
+        [placed[0], placed[1]],
+        [placed[1], placed[0]],
+      ]) {
+        if (!first || !second) continue;
+        // The Y button is the universal cancel; it closes whatever panel is open.
+        await controls.pressButton('left', 'y-button', 2, 3);
+        await frames(3);
+        await select(first);
+        const openedFirst =
+          app.turretInspector.xrRoot.visible && app.turretInspector.turret?.id === first.id;
+        await select(second);
+        attempts.push({
+          first: first.id,
+          second: second.id,
+          openedFirst,
+          switched:
+            app.turretInspector.xrRoot.visible && app.turretInspector.turret?.id === second.id,
+        });
+        await controls.pressButton('left', 'y-button', 2, 3);
+        await frames(3);
+      }
+      return { attempts, inspectorClosedAfter: !app.turretInspector.xrRoot.visible };
+    });
+    record(
+      'xr-inspector-moves-to-another-turret-without-closing',
+      reselect.attempts.length > 0 &&
+        reselect.attempts.every((attempt) => attempt.openedFirst && attempt.switched),
+      reselect,
+    );
+
     const assault = await page.evaluate(async () => {
       const app = window.__riftBastionApp;
       const sim = app.sim;

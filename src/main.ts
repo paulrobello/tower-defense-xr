@@ -557,6 +557,9 @@ export function mountApp(container: HTMLElement): AppRuntime {
     }),
     isBusy: () =>
       xrSettings.visible || turretInspector.xrRoot.visible || state.phase === 'calibrate',
+    // With a turret's panel open, the trigger still reaches another turret under the aim.
+    onWorldPickWhileModal: () =>
+      turretInspector.xrRoot.visible && !xrSettings.visible && !missionOverlay.visible,
     getMovableWidgets: () => [
       xrSettings.visible
         ? xrSettings.root
