@@ -813,6 +813,28 @@ try {
     budget,
   );
 
+  // Settings opened from the result panel replaces it, and hands back to it when closed.
+  const resultPanelSettings = await page.evaluate(async () => {
+    const app = window.__riftBastionApp;
+    app.state.transition('defeat', 'walk-p2');
+    await window.__xrEmu.frames(6);
+    const resultShown = app.missionOverlay.visible === true && app.xrSettings.visible === false;
+    app.missionOverlay.activate('open-settings');
+    await window.__xrEmu.frames(3);
+    const settingsOnly = app.missionOverlay.visible === false && app.xrSettings.visible === true;
+    app.xrSettings.activate('close');
+    await window.__xrEmu.frames(3);
+    const resultReturned = app.missionOverlay.visible === true && app.xrSettings.visible === false;
+    return { resultShown, settingsOnly, resultReturned };
+  });
+  record(
+    'xr-settings-replaces-result-panel-and-returns',
+    resultPanelSettings.resultShown &&
+      resultPanelSettings.settingsOnly &&
+      resultPanelSettings.resultReturned,
+    resultPanelSettings,
+  );
+
   // Clean XR session exit
   await page.evaluate(() => window.__riftBastionApp?.shell.xr.exit());
   await page.waitForFunction(
