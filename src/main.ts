@@ -361,6 +361,7 @@ export function mountApp(container: HTMLElement): AppRuntime {
 
   const occlusion = createOcclusionController({
     initialMode: initial.roomOcclusion,
+    renderer: shell.renderer,
   });
   occlusion.setRoomMeshDebugVisible(initial.showRoomMesh);
   shell.scene.add(occlusion.root);
@@ -1224,9 +1225,7 @@ export function mountApp(container: HTMLElement): AppRuntime {
         const automaticDepthMesh = xrRenderer.getDepthSensingMesh();
         if (automaticDepthMesh) automaticDepthMesh.visible = false;
       }
-      occlusion.updateFromXrFrame(frame, shell.xr.reference, {
-        glBinding: gpuDepth ? xrRenderer.getBinding() : null,
-      });
+      occlusion.updateFromXrFrame(frame, shell.xr.reference);
       if (captureXr) xrCpuMs.depth = performance.now() - depthStarted;
 
       if (state.phase === 'prep' || state.phase === 'wave' || state.phase === 'intermission') {

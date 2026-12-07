@@ -232,8 +232,8 @@ export function createXrSessionManager(options: XrSessionManagerOptions): XrSess
     return negotiated;
   }
 
-  // Framebuffer scale and the frame-rate request stay here rather than in the library options:
-  // the scale can change between entries, and the negotiation reports refusals and the settled rate.
+  // The framebuffer scale rides on each enter() because it can change between entries. The
+  // frame-rate request stays here: the negotiation reports refusals and the settled rate.
   const optionalFeatures = (options.optionalFeatures ?? AR_OPTIONAL_FEATURES).filter(
     (feature) => feature !== 'depth-sensing' || depthSensing !== null,
   );
@@ -284,10 +284,9 @@ export function createXrSessionManager(options: XrSessionManagerOptions): XrSess
       return false;
     }
     setState({ status: 'requesting' });
-    // Framebuffer scale only applies at projection-layer creation, i.e. before setSession.
-    if (!renderer.xr.isPresenting) renderer.xr.setFramebufferScaleFactor(state.framebufferScale);
     try {
-      await core.enter();
+      // The scale only applies when the projection layer is created, so it rides on the entry.
+      await core.enter({ framebufferScale: state.framebufferScale });
     } catch (error) {
       setState({ status: 'error', error: describeXrError(error) });
       return false;

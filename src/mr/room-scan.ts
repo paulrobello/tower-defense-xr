@@ -1,9 +1,12 @@
 /**
  * WebXR room-scale plane & mesh ingestion, semantic surface classification, session-feature
  * diagnostics (unsupported / denied vs empty scan), and surface-relative anchor registry.
+ * Detected planes and meshes are polled through the toolkit's `createRoomScan`.
  *
  * Consumed identically by `nav/`, `mr/`, and `xr/` via `RoomSurfaceModel`.
  */
+
+import { createRoomScan, type RoomScan } from '@par/xr-workspace';
 import * as THREE from 'three';
 import { createVirtualRoomSurfaces } from './virtual-room.ts';
 
@@ -377,10 +380,11 @@ interface ExtractedMeshLocal {
 }
 
 function extractMeshLocalGeometry(
-  mesh: XRMesh,
+  vertices: Float32Array,
+  indices: Uint32Array,
+  semanticLabel: string | null,
   meshPoseMatrix: THREE.Matrix4,
 ): ExtractedMeshLocal | null {
-  const { vertices, indices } = mesh;
   const vertexCount = Math.floor(vertices.length / 3);
   if (vertexCount < 3) return null;
 
@@ -417,7 +421,7 @@ function extractMeshLocalGeometry(
   _scratchInvRotation.extractRotation(meshPoseMatrix).invert();
   _scratchWorldUp.set(0, 1, 0).applyMatrix4(_scratchInvRotation).normalize();
 
-  const kind = classifySemanticLabel(mesh.semanticLabel);
+  const kind = classifySemanticLabel(semanticLabel);
   const localNormal = new THREE.Vector3();
   const isPlanarOpen = totalArea > 1e-8 && areaNormal.length() > 1e-3 * totalArea;
 
@@ -631,6 +635,7 @@ export function createRoomSurfaceModel(options: RoomSurfaceModelOptions = {}): R
     XRMesh,
     { lastChangedTime: number; extracted: ExtractedMeshLocal | null }
   >();
+  let scan: RoomScan = createRoomScan();
   const anchors = new Map<string, InternalAnchorRecord>();
   const listeners = new Set<RoomSurfaceListener>();
 
@@ -907,22 +912,22 @@ export function createRoomSurfaceModel(options: RoomSurfaceModelOptions = {}): R
 
       const prevStatus = status;
       const enabledFeatures = frame.session?.enabledFeatures;
-      let planes: XRFrame['detectedPlanes'];
-      let meshes: XRFrame['detectedMeshes'];
-      try {
-        if (!enabledFeatures || enabledFeatures.includes('plane-detection')) {
-          planes = frame.detectedPlanes;
-        }
-        if (!enabledFeatures || enabledFeatures.includes('mesh-detection')) {
-          meshes = frame.detectedMeshes;
-        }
-      } catch {
+      // The toolkit reads only the feature sets the session enabled. A frame with an unreadable set
+      // or a thrown pose read keeps the last snapshot whole: a partial one could empty the room and
+      // drop the game into the virtual arena.
+      const scanResult = scan.update(frame, referenceSpace);
+      if (
+        scanResult.failedPoses > 0 ||
+        scanResult.planes === 'failed' ||
+        scanResult.meshes === 'failed'
+      ) {
         return buildSnapshot();
       }
-      if (usingVirtualFallback && !planes?.size && !meshes?.size) return buildSnapshot();
+      if (usingVirtualFallback && scan.surfaces.size === 0) return buildSnapshot();
       const features = {
-        planeDetection: enabledFeatures?.includes('plane-detection') ?? planes !== undefined,
-        meshDetection: enabledFeatures?.includes('mesh-detection') ?? meshes !== undefined,
+        planeDetection:
+          enabledFeatures?.includes('plane-detection') ?? scanResult.planes === 'read',
+        meshDetection: enabledFeatures?.includes('mesh-detection') ?? scanResult.meshes === 'read',
       };
       const featuresChanged =
         features.planeDetection !== grantedFeatures.planeDetection ||
@@ -945,98 +950,86 @@ export function createRoomSurfaceModel(options: RoomSurfaceModelOptions = {}): R
       const nowMs = frameOptions?.nowMs ?? nowFn();
       if (scanStartedAtMs === null) scanStartedAtMs = nowMs;
 
+      // Planes precede meshes so surface order stays stable for consumers that tie-break on it.
       const nextSurfaces: RoomSurface[] = [];
-      const readPose = (space: XRSpace): XRPose | null => {
-        try {
-          return frame.getPose(space, referenceSpace) ?? null;
-        } catch {
-          scanInterrupted = true;
-          return null;
-        }
-      };
-      let scanInterrupted = false;
 
-      if (features.planeDetection) {
-        for (const plane of planes ?? []) {
-          const pose = readPose(plane.planeSpace);
-          if (!pose) continue;
-          const worldMatrix = new THREE.Matrix4().fromArray(pose.transform.matrix);
-          const tracked = getOrUpdateTrackedEntry(
-            plane,
-            'plane',
-            plane.lastChangedTime,
+      for (const [source, scanned] of scan.surfaces) {
+        if (scanned.type !== 'plane' || !scanned.tracked) continue;
+        const tracked = getOrUpdateTrackedEntry(
+          source,
+          'plane',
+          scanned.lastChangedTime,
+          scanned.matrix,
+        );
+        const previous = surfaceMap.get(tracked.id);
+        if (previous?.revision === tracked.revision) {
+          nextSurfaces.push(previous);
+          continue;
+        }
+        if (scanned.polygon.length < 3) continue;
+        nextSurfaces.push(
+          buildRoomSurfaceFromLocalPolygon({
+            id: tracked.id,
+            source: 'plane',
+            semanticLabel: scanned.label,
+            orientation: (source as XRPlane).orientation,
+            revision: tracked.revision,
+            lastChangedTime: scanned.lastChangedTime,
+            worldMatrix: scanned.matrix,
+            localPolygon: scanned.polygon.map((p) => ({ x: p.x, z: p.z })),
+          }),
+        );
+      }
+
+      for (const [source, scanned] of scan.surfaces) {
+        if (scanned.type !== 'mesh' || !scanned.tracked) continue;
+        const mesh = source as XRMesh;
+        const meshPoseMatrix = scanned.matrix.clone();
+
+        let cached = meshLocalCache.get(mesh);
+        if (!cached || cached.lastChangedTime !== scanned.lastChangedTime) {
+          cached = {
+            lastChangedTime: scanned.lastChangedTime,
+            extracted: extractMeshLocalGeometry(
+              scanned.vertices,
+              scanned.indices,
+              scanned.label,
+              meshPoseMatrix,
+            ),
+          };
+          meshLocalCache.set(mesh, cached);
+        }
+        const extracted = cached.extracted;
+        if (!extracted) continue;
+
+        const worldMatrix = meshPoseMatrix.clone().multiply(extracted.localToMeshMatrix);
+        const tracked = getOrUpdateTrackedEntry(mesh, 'mesh', scanned.lastChangedTime, worldMatrix);
+        const previous = surfaceMap.get(tracked.id);
+        if (previous?.revision === tracked.revision) {
+          nextSurfaces.push(previous);
+          continue;
+        }
+        const extraBoundsPoints = extracted.localVertices.map((v) =>
+          v.clone().applyMatrix4(meshPoseMatrix),
+        );
+        nextSurfaces.push(
+          buildRoomSurfaceFromLocalPolygon({
+            id: tracked.id,
+            source: 'mesh',
+            semanticLabel: scanned.label,
+            revision: tracked.revision,
+            lastChangedTime: scanned.lastChangedTime,
             worldMatrix,
-          );
-          const previous = surfaceMap.get(tracked.id);
-          if (previous?.revision === tracked.revision) {
-            nextSurfaces.push(previous);
-            continue;
-          }
-          if (plane.polygon.length < 3) continue;
-          const localPolygon = plane.polygon.map((p) => ({ x: p.x, z: p.z }));
-          nextSurfaces.push(
-            buildRoomSurfaceFromLocalPolygon({
-              id: tracked.id,
-              source: 'plane',
-              semanticLabel: plane.semanticLabel ?? null,
-              orientation: plane.orientation,
-              revision: tracked.revision,
-              lastChangedTime: plane.lastChangedTime,
-              worldMatrix,
-              localPolygon,
-            }),
-          );
-        }
+            localPolygon: extracted.localPolygon,
+            extraBoundsPoints,
+            meshVertices: scanned.vertices,
+            meshWorldMatrix: meshPoseMatrix,
+            meshIndices: scanned.indices,
+          }),
+        );
       }
 
-      if (features.meshDetection) {
-        for (const mesh of meshes ?? []) {
-          const pose = readPose(mesh.meshSpace);
-          if (!pose) continue;
-          const meshPoseMatrix = new THREE.Matrix4().fromArray(pose.transform.matrix);
-
-          let cached = meshLocalCache.get(mesh);
-          if (!cached || cached.lastChangedTime !== mesh.lastChangedTime) {
-            cached = {
-              lastChangedTime: mesh.lastChangedTime,
-              extracted: extractMeshLocalGeometry(mesh, meshPoseMatrix),
-            };
-            meshLocalCache.set(mesh, cached);
-          }
-          const extracted = cached.extracted;
-          if (!extracted) continue;
-
-          const worldMatrix = meshPoseMatrix.clone().multiply(extracted.localToMeshMatrix);
-          const tracked = getOrUpdateTrackedEntry(mesh, 'mesh', mesh.lastChangedTime, worldMatrix);
-          const previous = surfaceMap.get(tracked.id);
-          if (previous?.revision === tracked.revision) {
-            nextSurfaces.push(previous);
-            continue;
-          }
-          const extraBoundsPoints = extracted.localVertices.map((v) =>
-            v.clone().applyMatrix4(meshPoseMatrix),
-          );
-          nextSurfaces.push(
-            buildRoomSurfaceFromLocalPolygon({
-              id: tracked.id,
-              source: 'mesh',
-              semanticLabel: mesh.semanticLabel ?? null,
-              revision: tracked.revision,
-              lastChangedTime: mesh.lastChangedTime,
-              worldMatrix,
-              localPolygon: extracted.localPolygon,
-              extraBoundsPoints,
-              meshVertices: mesh.vertices,
-              meshWorldMatrix: meshPoseMatrix,
-              meshIndices: mesh.indices,
-            }),
-          );
-        }
-      }
-
-      if (scanInterrupted || (usingVirtualFallback && nextSurfaces.length === 0)) {
-        return buildSnapshot();
-      }
+      if (usingVirtualFallback && nextSurfaces.length === 0) return buildSnapshot();
       usingVirtualFallback = false;
       let nextStatus: RoomScanStatus;
       if (nextSurfaces.length > 0) {
@@ -1096,6 +1089,8 @@ export function createRoomSurfaceModel(options: RoomSurfaceModelOptions = {}): R
       return buildSnapshot();
     },
     reset() {
+      scan.dispose();
+      scan = createRoomScan();
       trackedSources.clear();
       anchors.clear();
       surfaces = [];

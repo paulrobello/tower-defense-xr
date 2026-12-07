@@ -590,3 +590,75 @@ describe('Virtual Tactical Arena', () => {
     expect(turret.position.z).toBeCloseTo(-0.1, 5);
   });
 });
+
+describe('pose read failures and geometry buffers', () => {
+  it('keeps the last snapshot whole when one of several pose reads fails', () => {
+    const model = createRoomSurfaceModel({ emptyGraceMs: 0 });
+    const floorPlane = makePlane({
+      orientation: 'horizontal',
+      semanticLabel: 'floor',
+      polygon: [
+        { x: -2, z: -1.5 },
+        { x: 2, z: -1.5 },
+        { x: 2, z: 1.5 },
+        { x: -2, z: 1.5 },
+      ],
+    });
+    const secondPlane = { ...floorPlane, planeSpace: {} as XRSpace };
+    const { frame, referenceSpace } = makeFrame({
+      enabledFeatures: ['plane-detection'],
+      planes: [
+        { plane: floorPlane, pose: makePose(new THREE.Vector3(0, 0, 0)) },
+        { plane: secondPlane, pose: makePose(new THREE.Vector3(0, 0, -3)) },
+      ],
+    });
+    const ready = model.updateFromFrame(frame, referenceSpace, { nowMs: 100 });
+    expect(ready.status).toBe('ready');
+    expect(ready.surfaces).toHaveLength(2);
+
+    const failing = Object.create(frame, {
+      getPose: {
+        value: (space: XRSpace) => {
+          if (space === floorPlane.planeSpace) {
+            throw new DOMException('Frame is no longer active', 'InvalidStateError');
+          }
+          return frame.getPose(space, referenceSpace);
+        },
+      },
+    }) as XRFrame;
+    const kept = model.updateFromFrame(failing, referenceSpace, { nowMs: 5000 });
+    expect(kept.status).toBe('ready');
+    expect(kept.surfaces).toBe(ready.surfaces);
+
+    const recovered = model.updateFromFrame(frame, referenceSpace, { nowMs: 5100 });
+    expect(recovered.status).toBe('ready');
+    expect(recovered.surfaces).toBe(ready.surfaces);
+  });
+
+  it('keeps the same mesh geometry buffers when only the mesh pose changes', () => {
+    const model = createRoomSurfaceModel({ emptyGraceMs: 0 });
+    const deskMesh = makeBoxMesh({
+      width: 1.2,
+      height: 0.78,
+      depth: 0.8,
+      semanticLabel: 'desk',
+    });
+    const first = makeFrame({
+      enabledFeatures: ['mesh-detection'],
+      meshes: [{ mesh: deskMesh, pose: makePose(new THREE.Vector3(0.5, 0, -0.4)) }],
+    });
+    model.updateFromFrame(first.frame, first.referenceSpace, { nowMs: 50 });
+    const before = model.getSurfacesByKind('table')[0];
+
+    const second = makeFrame({
+      enabledFeatures: ['mesh-detection'],
+      meshes: [{ mesh: deskMesh, pose: makePose(new THREE.Vector3(0.5, 0.01, -0.4)) }],
+    });
+    model.updateFromFrame(second.frame, second.referenceSpace, { nowMs: 64 });
+    const after = model.getSurfacesByKind('table')[0];
+
+    expect(after?.revision).toBe((before?.revision ?? 0) + 1);
+    expect(after?.meshVertices).toBe(before?.meshVertices);
+    expect(after?.meshIndices).toBe(before?.meshIndices);
+  });
+});

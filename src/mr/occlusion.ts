@@ -2,10 +2,9 @@
  * Layered mixed-reality occlusion controller for Rift Bastion (PRD D5, Risks).
  *
  * Supports runtime switching between the three Settings modes:
- * - `'auto-depth'`: prefers WebXR `depth-sensing` (`gpu-optimized` or `cpu-optimized` into a
- *   reusable `THREE.DataTexture` with zero per-frame allocations) and gracefully falls back to
- *   `'room-mesh'` whenever `XRFrame.getDepthInformation` / `XRWebGLBinding.getDepthInformation`
- *   is unavailable.
+ * - `'auto-depth'`: prefers WebXR `depth-sensing`. The toolkit's `createDepthOcclusion` acquires
+ *   each eye's depth; this module binds it to its own per-role shader and gracefully falls back to
+ *   `'room-mesh'` whenever no eye yields depth.
  * - `'room-mesh'`: depth-only (`colorWrite: false, depthWrite: true`) occluder meshes built from
  *   scanned planes and meshes, with exact geometric portal aperture cutouts (`cutPortalApertures`)
  *   punched through EVERY co-located host surface representation (both plane and offset mesh) and
@@ -17,6 +16,8 @@
  * while foreground real hands and furniture in front of the wall remain able to occlude the rim
  * and interior.
  */
+
+import { createDepthOcclusion, type DepthOcclusion, type DepthViewState } from '@par/xr-workspace';
 import * as THREE from 'three';
 import type { RoomOcclusionOption } from '../settings/store.ts';
 
@@ -164,11 +165,11 @@ export interface OcclusionControllerOptions {
   cutOptions?: CutPortalAperturesOptions;
   /** Max views buffered (default 2 for stereo XR). */
   maxViews?: number;
-}
-
-export interface UpdateFromXrFrameOptions {
-  glBinding?: XRWebGLBinding | null;
-  viewerPose?: XRViewerPose | null;
+  /**
+   * Depth acquisition runs through the toolkit and reads `renderer.xr.getBinding()` for the GPU
+   * path. Without a renderer, auto-depth always falls back.
+   */
+  renderer?: THREE.WebGLRenderer;
 }
 
 export interface OcclusionController {
@@ -188,7 +189,6 @@ export interface OcclusionController {
   updateFromXrFrame(
     frame: XRFrame | undefined,
     referenceSpace: XRReferenceSpace | null,
-    options?: UpdateFromXrFrameOptions,
   ): EffectiveOcclusionMode;
   bindView(viewIndex: number): boolean;
   bindCamera(camera: THREE.Camera, xrCamera?: { cameras?: readonly THREE.Camera[] }): number;
@@ -209,7 +209,6 @@ export const DEFAULT_DEPTH_BIAS = 0.02;
 export const DEFAULT_PORTAL_RIM_DEPTH_BIAS = 0.04;
 export const DEFAULT_FOREGROUND_MARGIN = 0.12;
 
-const DEPTH_ENCODING_CPU_RG8_UINT16 = 0;
 const DEPTH_ENCODING_GPU_LA8_UINT16 = 1;
 const DEPTH_ENCODING_FLOAT32_R = 2;
 const DEPTH_ENCODING_GPU_ARRAY_R = 3;
@@ -953,10 +952,6 @@ varying vec4 vRbOccClipPos;
 varying float vRbOccViewZ;
 
 float rbSampleRawDepthMeters( vec2 depthUv ) {
-  if ( uRbDepthEncoding < 0.5 ) {
-    vec2 rg = texture2D( uRbDepthTex, depthUv ).rg;
-    return dot( rg, vec2( 255.0, 65280.0 ) ) * uRbRawValueToMeters;
-  }
   if ( uRbDepthEncoding < 1.5 ) {
     vec4 la = texture2D( uRbDepthTex, depthUv );
     return ( la.r * 255.0 + la.a * 65280.0 ) * uRbRawValueToMeters;
@@ -1355,10 +1350,8 @@ interface MutableDepthViewSlot {
   normDepthBufferFromNormView: THREE.Matrix4;
   arrayLayer: number;
   encoding: number;
-  cpuBytes: Uint8Array | null;
-  cpuFloats: Float32Array | null;
-  dataTexture: THREE.DataTexture | null;
-  gpuTexture: THREE.ExternalTexture | null;
+  /** Decoded metres behind the CPU depth texture; empty for the GPU path. */
+  metres: Float32Array | null;
   activeTexture: THREE.Texture | null;
 }
 
@@ -1405,25 +1398,6 @@ function createDummyDepthArray(): THREE.DataArrayTexture {
   return tex;
 }
 
-function detectCpuDepthFormat(
-  depthInfo: XRCPUDepthInformation,
-  sessionFormat?: string,
-): DepthDataFormat {
-  if (sessionFormat === 'float32') return 'float32';
-  if (sessionFormat === 'unsigned-short') return 'unsigned-short';
-  if (sessionFormat === 'luminance-alpha') return 'luminance-alpha';
-  const pixelCount = Math.max(1, depthInfo.width * depthInfo.height);
-  const bytesPerPixel = depthInfo.data.byteLength / pixelCount;
-  if (bytesPerPixel >= 4) return 'float32';
-  return 'luminance-alpha';
-}
-
-function detectGpuDepthFormat(sessionFormat?: string): DepthDataFormat {
-  if (sessionFormat === 'float32') return 'float32';
-  if (sessionFormat === 'unsigned-short') return 'unsigned-short';
-  return 'luminance-alpha';
-}
-
 function createDepthViewSlot(viewIndex: number): MutableDepthViewSlot {
   return {
     viewIndex,
@@ -1434,13 +1408,42 @@ function createDepthViewSlot(viewIndex: number): MutableDepthViewSlot {
     rawValueToMeters: 1,
     normDepthBufferFromNormView: new THREE.Matrix4(),
     arrayLayer: 0,
-    encoding: DEPTH_ENCODING_CPU_RG8_UINT16,
-    cpuBytes: null,
-    cpuFloats: null,
-    dataTexture: null,
-    gpuTexture: null,
+    encoding: DEPTH_ENCODING_FLOAT32_R,
+    metres: null,
     activeTexture: null,
   };
+}
+
+/** Copies one acquired eye into its slot. The shader decodes by the same rules as the toolkit. */
+function adoptDepthView(slot: MutableDepthViewSlot, view: DepthViewState | undefined): boolean {
+  if (!view || view.source === 'none' || !view.texture) {
+    slot.source = 'none';
+    slot.activeTexture = null;
+    return false;
+  }
+  const gpu = view.source === 'gpu';
+  if (gpu) {
+    slot.encoding = view.array
+      ? view.packed
+        ? DEPTH_ENCODING_GPU_ARRAY_LA8_UINT16
+        : DEPTH_ENCODING_GPU_ARRAY_R
+      : view.packed
+        ? DEPTH_ENCODING_GPU_LA8_UINT16
+        : DEPTH_ENCODING_FLOAT32_R;
+  } else {
+    // CPU depth is already in metres, so the shader multiplies by 1.
+    slot.encoding = DEPTH_ENCODING_FLOAT32_R;
+  }
+  slot.source = view.source;
+  slot.format = gpu ? (view.packed ? 'luminance-alpha' : 'float32') : 'float32';
+  slot.width = view.width;
+  slot.height = view.height;
+  slot.rawValueToMeters = view.rawToMeters;
+  slot.normDepthBufferFromNormView.copy(view.uv);
+  slot.arrayLayer = view.array ? view.layer : 0;
+  slot.metres = gpu ? null : view.meters;
+  slot.activeTexture = view.texture;
+  return true;
 }
 
 function clonePortalAperture(portal: PortalAperture): PortalAperture {
@@ -1462,6 +1465,10 @@ export function createOcclusionController(
 ): OcclusionController {
   const maxViews = Math.max(1, options.maxViews ?? 2);
   const cutOptions: CutPortalAperturesOptions = { ...options.cutOptions };
+  // This module owns the three.js depth mesh itself, so the toolkit only acquires.
+  const depth: DepthOcclusion | null = options.renderer
+    ? createDepthOcclusion(options.renderer, { keepThreeDepthMesh: true })
+    : null;
 
   const root = new THREE.Group();
   root.name = 'mr-occlusion-root';
@@ -1532,7 +1539,7 @@ export function createOcclusionController(
     uRbOccEnabled: { value: 0 },
     uRbDepthTex: { value: dummyDepth2D },
     uRbDepthArrayTex: { value: dummyDepthArray },
-    uRbDepthEncoding: { value: DEPTH_ENCODING_CPU_RG8_UINT16 },
+    uRbDepthEncoding: { value: DEPTH_ENCODING_FLOAT32_R },
     uRbDepthArrayLayer: { value: 0 },
     uRbDepthTexSize: { value: new THREE.Vector2(1, 1) },
     uRbNormDepthFromNormView: { value: new THREE.Matrix4() },
@@ -1606,146 +1613,6 @@ export function createOcclusionController(
         listener(next);
       }
     }
-  }
-
-  function ensureCpuDataTexture(
-    slot: MutableDepthViewSlot,
-    width: number,
-    height: number,
-    format: DepthDataFormat,
-  ): THREE.DataTexture {
-    const isFloat = format === 'float32';
-    const currentIsFloat = slot.format === 'float32';
-    if (
-      slot.dataTexture &&
-      slot.width === width &&
-      slot.height === height &&
-      isFloat === currentIsFloat
-    ) {
-      return slot.dataTexture;
-    }
-
-    slot.dataTexture?.dispose();
-    if (isFloat) {
-      const floats = new Float32Array(width * height);
-      const tex = new THREE.DataTexture(floats, width, height, THREE.RedFormat, THREE.FloatType);
-      tex.flipY = false;
-      tex.generateMipmaps = false;
-      tex.minFilter = THREE.NearestFilter;
-      tex.magFilter = THREE.NearestFilter;
-      tex.wrapS = THREE.ClampToEdgeWrapping;
-      tex.wrapT = THREE.ClampToEdgeWrapping;
-      tex.colorSpace = THREE.NoColorSpace;
-      slot.cpuFloats = floats;
-      slot.cpuBytes = null;
-      slot.dataTexture = tex;
-    } else {
-      const bytes = new Uint8Array(width * height * 2);
-      const tex = new THREE.DataTexture(
-        bytes,
-        width,
-        height,
-        THREE.RGFormat,
-        THREE.UnsignedByteType,
-      );
-      tex.flipY = false;
-      tex.generateMipmaps = false;
-      tex.minFilter = THREE.NearestFilter;
-      tex.magFilter = THREE.NearestFilter;
-      tex.wrapS = THREE.ClampToEdgeWrapping;
-      tex.wrapT = THREE.ClampToEdgeWrapping;
-      tex.colorSpace = THREE.NoColorSpace;
-      slot.cpuBytes = bytes;
-      slot.cpuFloats = null;
-      slot.dataTexture = tex;
-    }
-
-    slot.width = width;
-    slot.height = height;
-    slot.format = format;
-    return slot.dataTexture;
-  }
-
-  function updateSlotFromCpuDepth(
-    slot: MutableDepthViewSlot,
-    depthInfo: XRCPUDepthInformation,
-    sessionFormat?: string,
-  ): boolean {
-    const { width, height, data } = depthInfo;
-    if (!(width > 0 && height > 0) || !data || data.byteLength === 0) {
-      return false;
-    }
-    const format = detectCpuDepthFormat(depthInfo, sessionFormat);
-    const texture = ensureCpuDataTexture(slot, width, height, format);
-
-    if (format === 'float32' && slot.cpuFloats) {
-      const byteLen = Math.min(data.byteLength, slot.cpuFloats.byteLength);
-      const elementCount = Math.floor(byteLen / 4);
-      if (elementCount > 0) {
-        slot.cpuFloats.set(new Float32Array(data, 0, elementCount));
-      }
-      slot.encoding = DEPTH_ENCODING_FLOAT32_R;
-    } else if (slot.cpuBytes) {
-      const byteLen = Math.min(data.byteLength, slot.cpuBytes.byteLength);
-      if (byteLen > 0) {
-        slot.cpuBytes.set(new Uint8Array(data, 0, byteLen));
-      }
-      slot.encoding = DEPTH_ENCODING_CPU_RG8_UINT16;
-    } else {
-      return false;
-    }
-
-    texture.needsUpdate = true;
-    slot.source = 'cpu';
-    slot.format = format;
-    slot.rawValueToMeters = depthInfo.rawValueToMeters;
-    slot.normDepthBufferFromNormView.fromArray(depthInfo.normDepthBufferFromNormView.matrix);
-    slot.arrayLayer = 0;
-    slot.activeTexture = texture;
-    return true;
-  }
-
-  function updateSlotFromGpuDepth(
-    slot: MutableDepthViewSlot,
-    depthInfo: XRWebGLDepthInformation,
-    viewIndex: number,
-    sessionFormat?: string,
-  ): boolean {
-    if (
-      ('isValid' in depthInfo && depthInfo.isValid === false) ||
-      !depthInfo.texture ||
-      !(depthInfo.width > 0 && depthInfo.height > 0)
-    ) {
-      return false;
-    }
-    const format = detectGpuDepthFormat(sessionFormat);
-    // R16UI needs a separate integer sampler, so let Auto Depth fall back if one is returned.
-    if (format === 'unsigned-short') return false;
-    if (!slot.gpuTexture) {
-      slot.gpuTexture = new THREE.ExternalTexture(depthInfo.texture);
-    } else {
-      slot.gpuTexture.sourceTexture = depthInfo.texture;
-    }
-
-    const isArray = depthInfo.textureType === 'texture-array';
-    slot.source = 'gpu';
-    slot.format = format;
-    slot.width = depthInfo.width;
-    slot.height = depthInfo.height;
-    slot.rawValueToMeters = depthInfo.rawValueToMeters;
-    slot.normDepthBufferFromNormView.fromArray(depthInfo.normDepthBufferFromNormView.matrix);
-    slot.arrayLayer = isArray ? (depthInfo.imageIndex ?? viewIndex) : 0;
-    if (isArray) {
-      slot.encoding =
-        format === 'luminance-alpha'
-          ? DEPTH_ENCODING_GPU_ARRAY_LA8_UINT16
-          : DEPTH_ENCODING_GPU_ARRAY_R;
-    } else {
-      slot.encoding =
-        format === 'luminance-alpha' ? DEPTH_ENCODING_GPU_LA8_UINT16 : DEPTH_ENCODING_FLOAT32_R;
-    }
-    slot.activeTexture = slot.gpuTexture;
-    return true;
   }
 
   function bindView(viewIndex: number): boolean {
@@ -1940,7 +1807,7 @@ export function createOcclusionController(
       return occluders.get(surfaceId)?.mesh;
     },
 
-    updateFromXrFrame(frame, referenceSpace, frameOptions = {}) {
+    updateFromXrFrame(frame, referenceSpace) {
       if (disposed) return resolveEffectiveMode();
       if (!frame) {
         clearDepthAvailability();
@@ -1948,13 +1815,11 @@ export function createOcclusionController(
         return resolveEffectiveMode();
       }
 
-      const session = frame.session as
-        | (XRSession & { depthUsage?: string; depthDataFormat?: string })
-        | undefined;
+      const enabledFeatures = frame.session?.enabledFeatures;
       if (
-        session?.enabledFeatures &&
-        session.enabledFeatures.length > 0 &&
-        !session.enabledFeatures.includes('depth-sensing')
+        enabledFeatures &&
+        enabledFeatures.length > 0 &&
+        !enabledFeatures.includes('depth-sensing')
       ) {
         clearDepthAvailability();
         syncOutputsAndNotify();
@@ -1966,63 +1831,17 @@ export function createOcclusionController(
         syncOutputsAndNotify();
         return resolveEffectiveMode();
       }
-
-      const viewerPose =
-        frameOptions.viewerPose ?? (referenceSpace ? frame.getViewerPose(referenceSpace) : null);
-      if (!viewerPose || viewerPose.views.length === 0) {
+      if (!depth || !referenceSpace) {
         clearDepthAvailability();
         syncOutputsAndNotify();
         return resolveEffectiveMode();
       }
 
-      const glBinding = frameOptions.glBinding ?? null;
-      const canTryGpu = Boolean(
-        glBinding &&
-          typeof glBinding.getDepthInformation === 'function' &&
-          session?.depthUsage !== 'cpu-optimized',
-      );
-      const canTryCpu = typeof frame.getDepthInformation === 'function';
-      if (!canTryGpu && !canTryCpu) {
-        clearDepthAvailability();
-        syncOutputsAndNotify();
-        return resolveEffectiveMode();
-      }
-
+      depth.update(frame, referenceSpace);
       let acquiredAny = false;
-
       for (let i = 0; i < viewSlots.length; i += 1) {
-        const view = viewerPose.views[i];
-        const slot = viewSlots[i] as MutableDepthViewSlot;
-        let updated = false;
-
-        if (view && canTryGpu && glBinding) {
-          try {
-            const gpuInfo = glBinding.getDepthInformation(view);
-            if (gpuInfo) {
-              updated = updateSlotFromGpuDepth(slot, gpuInfo, i, session?.depthDataFormat);
-            }
-          } catch {
-            // Runtime may reject GPU binding calls when session negotiated cpu-optimized depth.
-          }
-        }
-
-        if (view && !updated && canTryCpu) {
-          try {
-            const cpuInfo = frame.getDepthInformation(view);
-            if (cpuInfo) {
-              updated = updateSlotFromCpuDepth(slot, cpuInfo, session?.depthDataFormat);
-            }
-          } catch {
-            // Runtime may throw if depth is temporarily unavailable on this frame.
-          }
-        }
-
-        if (updated) {
+        if (adoptDepthView(viewSlots[i] as MutableDepthViewSlot, depth.views[i]))
           acquiredAny = true;
-        } else {
-          slot.source = 'none';
-          slot.activeTexture = null;
-        }
       }
 
       if (acquiredAny) {
@@ -2057,13 +1876,14 @@ export function createOcclusionController(
     getViewDepthState(viewIndex = 0) {
       const slot = viewSlots[viewIndex];
       if (!slot) return null;
-      const backingBuffer = slot.cpuBytes?.buffer ?? slot.cpuFloats?.buffer ?? null;
+      const backingBuffer = slot.metres?.buffer ?? null;
       return Object.freeze({
         viewIndex: slot.viewIndex,
         source: slot.source,
         format: slot.format,
         texture: slot.activeTexture,
-        dataTexture: slot.dataTexture,
+        dataTexture:
+          slot.source === 'cpu' ? (slot.activeTexture as THREE.DataTexture | null) : null,
         backingBuffer,
         width: slot.width,
         height: slot.height,
@@ -2100,13 +1920,9 @@ export function createOcclusionController(
       eyeBindMesh.removeFromParent();
       eyeBindGeo.dispose();
       eyeBindMat.dispose();
+      depth?.dispose();
       for (const slot of viewSlots) {
-        slot.dataTexture?.dispose();
-        slot.dataTexture = null;
-        slot.gpuTexture?.dispose();
-        slot.gpuTexture = null;
-        slot.cpuBytes = null;
-        slot.cpuFloats = null;
+        slot.metres = null;
         slot.activeTexture = null;
       }
       dummyDepth2D.dispose();

@@ -242,9 +242,14 @@ function makeFakeXrFrame(options: {
   };
 }
 
+/** Depth is acquired through `renderer.xr.getBinding()`; nothing else of the renderer is read. */
+function fakeRenderer(getBinding?: () => XRWebGLBinding | null): THREE.WebGLRenderer {
+  return { xr: { getBinding } } as unknown as THREE.WebGLRenderer;
+}
+
 describe('MR Occlusion Controller — mode transitions and fallback detection', () => {
   it('falls back cleanly from auto-depth to room-mesh when getDepthInformation is unavailable', () => {
-    const controller = createOcclusionController();
+    const controller = createOcclusionController({ renderer: fakeRenderer() });
     const transitions: OcclusionState[] = [];
     const unsub = controller.subscribe((state) => transitions.push(state));
 
@@ -310,7 +315,7 @@ describe('MR Occlusion Controller — mode transitions and fallback detection', 
   });
 
   it('falls back to room-mesh when depth-sensing is not in enabledFeatures or after resetDepth()', () => {
-    const controller = createOcclusionController();
+    const controller = createOcclusionController({ renderer: fakeRenderer() });
     const withDepth = makeFakeXrFrame({ depthDataFormat: 'luminance-alpha' });
     expect(controller.updateFromXrFrame(withDepth.frame, withDepth.referenceSpace)).toBe(
       'depth-sensing',
@@ -334,7 +339,10 @@ describe('MR Occlusion Controller — mode transitions and fallback detection', 
   });
 
   it('skips depth texture reads when mode is room-mesh or off', () => {
-    const controller = createOcclusionController({ initialMode: 'room-mesh' });
+    const controller = createOcclusionController({
+      initialMode: 'room-mesh',
+      renderer: fakeRenderer(),
+    });
     const fake = makeFakeXrFrame({});
     expect(controller.updateFromXrFrame(fake.frame, fake.referenceSpace)).toBe('room-mesh');
     expect(fake.frame.getDepthInformation).not.toHaveBeenCalled();
@@ -343,13 +351,18 @@ describe('MR Occlusion Controller — mode transitions and fallback detection', 
     expect(controller.updateFromXrFrame(fake.frame, fake.referenceSpace)).toBe('off');
     expect(fake.frame.getDepthInformation).not.toHaveBeenCalled();
 
+    // Returning to auto-depth resumes acquisition on the next frame.
+    controller.setMode('auto-depth');
+    expect(controller.updateFromXrFrame(fake.frame, fake.referenceSpace)).toBe('depth-sensing');
+    expect(fake.frame.getDepthInformation).toHaveBeenCalled();
+
     controller.dispose();
   });
 });
 
 describe('MR Occlusion Controller — depth-uniform updates & zero-allocation texture reuse', () => {
   it('reuses the exact DataTexture and backing buffer across frames without reallocations', () => {
-    const controller = createOcclusionController();
+    const controller = createOcclusionController({ renderer: fakeRenderer() });
     const views = [{ eye: 'left' }, { eye: 'right' }] as unknown as XRView[];
 
     const leftMat1 = [1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1];
@@ -388,22 +401,24 @@ describe('MR Occlusion Controller — depth-uniform updates & zero-allocation te
     const slot1Before = controller.getViewDepthState(1);
     expect(slot0Before?.dataTexture).toBeInstanceOf(THREE.DataTexture);
     expect(slot1Before?.dataTexture).toBeInstanceOf(THREE.DataTexture);
-    expect(slot0Before?.dataTexture?.format).toBe(THREE.RGFormat);
-    expect(slot0Before?.dataTexture?.type).toBe(THREE.UnsignedByteType);
+    // CPU depth arrives decoded: one float of metres per texel.
+    expect(slot0Before?.dataTexture?.format).toBe(THREE.RedFormat);
+    expect(slot0Before?.dataTexture?.type).toBe(THREE.FloatType);
     expect(slot0Before?.width).toBe(8);
     expect(slot0Before?.height).toBe(6);
+    expect(slot0Before?.rawValueToMeters).toBe(1);
+    expect(new Float32Array(slot0Before?.backingBuffer as ArrayBuffer)[0]).toBeCloseTo(1.25, 4);
+    expect(new Float32Array(slot1Before?.backingBuffer as ArrayBuffer)[0]).toBeCloseTo(2.5, 4);
 
     const version0Before = slot0Before?.dataTexture?.version ?? 0;
     const version1Before = slot1Before?.dataTexture?.version ?? 0;
 
     // Verify uniforms reflect view 0 by default and switch to view 1 via bindView/bindCamera.
-    expect(controller.uniforms.uRbRawValueToMeters.value).toBeCloseTo(0.001);
     expect(controller.uniforms.uRbNormDepthFromNormView.value.elements).toEqual(leftMat1);
 
     const leftCam = new THREE.PerspectiveCamera();
     const rightCam = new THREE.PerspectiveCamera();
     expect(controller.bindCamera(rightCam, { cameras: [leftCam, rightCam] })).toBe(1);
-    expect(controller.uniforms.uRbRawValueToMeters.value).toBeCloseTo(0.002);
     expect(controller.uniforms.uRbNormDepthFromNormView.value.elements).toEqual(rightMat1);
     expect(controller.uniforms.uRbDepthTex.value).toBe(slot1Before?.dataTexture);
 
@@ -447,12 +462,11 @@ describe('MR Occlusion Controller — depth-uniform updates & zero-allocation te
     expect(slot0After?.dataTexture?.version).toBeGreaterThan(version0Before);
     expect(slot1After?.dataTexture?.version).toBeGreaterThan(version1Before);
 
-    // Verify new little-endian uint16 depth value (2345 = 0x0929 -> low 0x29=41, high 0x09=9) landed in reused buffer.
-    const bytes = new Uint8Array(slot0After?.backingBuffer as ArrayBuffer);
-    expect(bytes[0]).toBe(2345 & 0xff);
-    expect(bytes[1]).toBe((2345 >> 8) & 0xff);
+    // New depth values landed in the reused buffers.
+    expect(new Float32Array(slot0After?.backingBuffer as ArrayBuffer)[0]).toBeCloseTo(2.345, 4);
+    expect(new Float32Array(slot1After?.backingBuffer as ArrayBuffer)[0]).toBeCloseTo(3.1, 4);
 
-    // Switching format to float32 reallocates once, disposes old texture, and updates encoding.
+    // A float32 session lands in the same decoded-metres texture: nothing to reallocate or dispose.
     const disposeSpy = vi.spyOn(slot0After?.dataTexture as THREE.DataTexture, 'dispose');
     const floatMap = new Map<XRView, XRCPUDepthInformation | null>([
       [
@@ -472,8 +486,9 @@ describe('MR Occlusion Controller — depth-uniform updates & zero-allocation te
       depthDataFormat: 'float32',
     });
     controller.updateFromXrFrame(floatFrame.frame, floatFrame.referenceSpace);
-    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect(disposeSpy).not.toHaveBeenCalled();
     const floatSlot = controller.getViewDepthState(0);
+    expect(floatSlot?.dataTexture).toBe(slot0After?.dataTexture);
     expect(floatSlot?.dataTexture?.format).toBe(THREE.RedFormat);
     expect(floatSlot?.dataTexture?.type).toBe(THREE.FloatType);
     expect(new Float32Array(floatSlot?.backingBuffer as ArrayBuffer)[0]).toBeCloseTo(1.85, 4);
@@ -486,7 +501,6 @@ describe('MR Occlusion Controller — depth-uniform updates & zero-allocation te
   });
 
   it('acquires GPU-optimized ExternalTexture depth (2D and texture-array) without reallocating', () => {
-    const controller = createOcclusionController();
     const views = [{ eye: 'left' }, { eye: 'right' }] as unknown as XRView[];
     const fakeTexA = { id: 'gpu-tex-a' } as unknown as WebGLTexture;
     const fakeTexB = { id: 'gpu-tex-b' } as unknown as WebGLTexture;
@@ -504,6 +518,7 @@ describe('MR Occlusion Controller — depth-uniform updates & zero-allocation te
         normDepthBufferFromNormView: { matrix: normMatrix } as unknown as XRRigidTransform,
       })),
     } as unknown as XRWebGLBinding;
+    const controller = createOcclusionController({ renderer: fakeRenderer(() => glBinding) });
 
     const fake = makeFakeXrFrame({
       views,
@@ -512,9 +527,7 @@ describe('MR Occlusion Controller — depth-uniform updates & zero-allocation te
       omitGetDepthInformation: true,
     });
 
-    expect(controller.updateFromXrFrame(fake.frame, fake.referenceSpace, { glBinding })).toBe(
-      'depth-sensing',
-    );
+    expect(controller.updateFromXrFrame(fake.frame, fake.referenceSpace)).toBe('depth-sensing');
     expect(controller.state.depthSource).toBe('gpu');
     const firstGpuTex = controller.getViewDepthState(0)?.texture as THREE.ExternalTexture;
     expect(firstGpuTex).toBeInstanceOf(THREE.ExternalTexture);
@@ -528,10 +541,86 @@ describe('MR Occlusion Controller — depth-uniform updates & zero-allocation te
 
     // Frame 2 updates underlying WebGLTexture handle on the exact same ExternalTexture wrapper.
     currentTexture = fakeTexB;
-    controller.updateFromXrFrame(fake.frame, fake.referenceSpace, { glBinding });
+    controller.updateFromXrFrame(fake.frame, fake.referenceSpace);
     const secondGpuTex = controller.getViewDepthState(0)?.texture as THREE.ExternalTexture;
     expect(secondGpuTex).toBe(firstGpuTex);
     expect(secondGpuTex.sourceTexture).toBe(fakeTexB);
+
+    controller.dispose();
+  });
+
+  it('binds packed luminance-alpha 2D GPU depth to the 2D sampler', () => {
+    const normMatrix = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const glBinding = {
+      getDepthInformation: () => ({
+        width: 160,
+        height: 160,
+        texture: { id: 'packed-2d' } as unknown as WebGLTexture,
+        rawValueToMeters: 0.0005,
+        normDepthBufferFromNormView: { matrix: normMatrix } as unknown as XRRigidTransform,
+      }),
+    } as unknown as XRWebGLBinding;
+    const controller = createOcclusionController({ renderer: fakeRenderer(() => glBinding) });
+    const fake = makeFakeXrFrame({
+      depthUsage: 'gpu-optimized',
+      depthDataFormat: 'luminance-alpha',
+      omitGetDepthInformation: true,
+    });
+
+    expect(controller.updateFromXrFrame(fake.frame, fake.referenceSpace)).toBe('depth-sensing');
+    expect(controller.state.depthDataFormat).toBe('luminance-alpha');
+    const gpuTex = controller.getViewDepthState(0)?.texture as THREE.ExternalTexture;
+    expect(controller.uniforms.uRbDepthTex.value).toBe(gpuTex);
+    expect(controller.uniforms.uRbDepthArrayTex.value).not.toBe(gpuTex);
+    expect(controller.uniforms.uRbDepthArrayLayer.value).toBe(0);
+    expect(controller.uniforms.uRbRawValueToMeters.value).toBeCloseTo(0.0005);
+
+    controller.dispose();
+  });
+
+  it('acquires CPU depth when the session negotiated cpu-optimized depth', () => {
+    const glBinding = {
+      getDepthInformation: () => {
+        throw new Error('GPU depth is not available under cpu-optimized usage');
+      },
+    } as unknown as XRWebGLBinding;
+    const controller = createOcclusionController({ renderer: fakeRenderer(() => glBinding) });
+    const fake = makeFakeXrFrame({
+      depthUsage: 'cpu-optimized',
+      depthDataFormat: 'luminance-alpha',
+    });
+
+    expect(controller.updateFromXrFrame(fake.frame, fake.referenceSpace)).toBe('depth-sensing');
+    expect(controller.state.depthSource).toBe('cpu');
+    const slot = controller.getViewDepthState(0);
+    expect(slot?.dataTexture).toBeInstanceOf(THREE.DataTexture);
+    // 1500 raw units at 0.001 metres each.
+    expect(new Float32Array(slot?.backingBuffer as ArrayBuffer)[0]).toBeCloseTo(1.5, 4);
+
+    controller.dispose();
+  });
+
+  it('falls back to room-mesh when a gpu-optimized session reports the unsupported unsigned-short format', () => {
+    const glBinding = {
+      getDepthInformation: () => ({
+        width: 160,
+        height: 160,
+        texture: { id: 'r16ui' } as unknown as WebGLTexture,
+        rawValueToMeters: 0.001,
+        normDepthBufferFromNormView: {
+          matrix: new Float32Array(16),
+        } as unknown as XRRigidTransform,
+      }),
+    } as unknown as XRWebGLBinding;
+    const controller = createOcclusionController({ renderer: fakeRenderer(() => glBinding) });
+    const fake = makeFakeXrFrame({
+      depthUsage: 'gpu-optimized',
+      depthDataFormat: 'unsigned-short',
+      omitGetDepthInformation: true,
+    });
+
+    expect(controller.updateFromXrFrame(fake.frame, fake.referenceSpace)).toBe('room-mesh');
+    expect(controller.state.depthAvailable).toBe(false);
 
     controller.dispose();
   });
@@ -1091,11 +1180,16 @@ describe('MR Occlusion — elliptical cutouts, FrontSide polygonOffset, and per-
   });
 
   it('binds the active stereo eye depth texture via the zero-triangle onBeforeRender hook', () => {
-    const controller = createOcclusionController({ initialMode: 'auto-depth' });
+    const controller = createOcclusionController({
+      initialMode: 'auto-depth',
+      renderer: fakeRenderer(),
+    });
     const views = [{ eye: 'left' }, { eye: 'right' }] as unknown as XRView[];
+    const leftMatrix = [1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1];
+    const rightMatrix = [0.5, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0.5, 1, 0, 1];
     const map = new Map<XRView, XRCPUDepthInformation | null>([
-      [views[0] as XRView, makeFakeCpuDepthInfo({ rawValueToMeters: 0.001 })],
-      [views[1] as XRView, makeFakeCpuDepthInfo({ rawValueToMeters: 0.002 })],
+      [views[0] as XRView, makeFakeCpuDepthInfo({ normMatrix: leftMatrix })],
+      [views[1] as XRView, makeFakeCpuDepthInfo({ normMatrix: rightMatrix })],
     ]);
     const fake = makeFakeXrFrame({ views, cpuDepthByView: map });
     controller.updateFromXrFrame(fake.frame, fake.referenceSpace);
@@ -1106,29 +1200,29 @@ describe('MR Occlusion — elliptical cutouts, FrontSide polygonOffset, and per-
 
     const leftCam = new THREE.PerspectiveCamera();
     const rightCam = new THREE.PerspectiveCamera();
-    const fakeRenderer = {
+    const hookRenderer = {
       xr: { isPresenting: true, getCamera: () => ({ cameras: [leftCam, rightCam] }) },
     } as unknown as THREE.WebGLRenderer;
 
     hook.onBeforeRender(
-      fakeRenderer,
+      hookRenderer,
       new THREE.Scene(),
       rightCam,
       hook.geometry,
       hook.material as THREE.Material,
       null as unknown as THREE.Group,
     );
-    expect(controller.uniforms.uRbRawValueToMeters.value).toBeCloseTo(0.002);
+    expect(controller.uniforms.uRbNormDepthFromNormView.value.elements).toEqual(rightMatrix);
 
     hook.onBeforeRender(
-      fakeRenderer,
+      hookRenderer,
       new THREE.Scene(),
       leftCam,
       hook.geometry,
       hook.material as THREE.Material,
       null as unknown as THREE.Group,
     );
-    expect(controller.uniforms.uRbRawValueToMeters.value).toBeCloseTo(0.001);
+    expect(controller.uniforms.uRbNormDepthFromNormView.value.elements).toEqual(leftMatrix);
 
     controller.dispose();
   });
@@ -1165,7 +1259,10 @@ describe('MR Occlusion — elliptical cutouts, FrontSide polygonOffset, and per-
   });
 
   it('injects bilinear depth sampling and soft portal-interior alpha feathering into custom portal shaders', () => {
-    const controller = createOcclusionController({ initialMode: 'auto-depth' });
+    const controller = createOcclusionController({
+      initialMode: 'auto-depth',
+      renderer: fakeRenderer(),
+    });
     const views = [{ eye: 'left' }] as unknown as XRView[];
     const map = new Map<XRView, XRCPUDepthInformation | null>([
       [views[0] as XRView, makeFakeCpuDepthInfo({ width: 160, height: 120 })],
