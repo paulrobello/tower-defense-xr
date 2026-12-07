@@ -568,6 +568,9 @@ try {
     const { app } = emu.ctx();
     if (!app) throw new Error('Missing app');
 
+    const programKeys = () =>
+      new Set(app.shell.renderer.info.programs.map((program) => program.cacheKey));
+    const programsBeforeWave = programKeys();
     const creditsBeforeLaunch = app.sim.getState().credits;
 
     // Launch Wave 1 via the spatial Tactical HUD primary button (`Launch Wave`)
@@ -662,6 +665,8 @@ try {
       creditsAfter: st.credits,
       creditGain: st.credits - creditsBeforeLaunch,
       killEvents: hist.filter((e) => e.type === 'enemy-killed').length,
+      // Shader programs linked while Wave 1 ran. A program linked in play hitches the frame.
+      newProgramsInWave: [...programKeys()].filter((key) => !programsBeforeWave.has(key)),
       portalChevronSnap,
       nearCoreChevronSnap,
     };
@@ -693,6 +698,10 @@ try {
     const emu = window.__xrEmu;
     const { renderer, app } = emu.ctx();
     if (!renderer || !app) throw new Error('Missing renderer or app');
+
+    const programKeys = () =>
+      new Set(app.shell.renderer.info.programs.map((program) => program.cacheKey));
+    const programsBeforeBoss = programKeys();
 
     // Switch occlusion to 'room-mesh' briefly to verify full layered renderOrder hierarchy
     // (-100 room occluder < -10 portal mask < -5 shadow catcher < 0 world blockouts < 1000 HUD overlays)
@@ -767,9 +776,22 @@ try {
         xrPassesRecorded: emu.passes.length,
         latestPerfDrawsMax: perfSnap.current?.drawsMax ?? null,
       },
+      newProgramsInBoss: [...programKeys()].filter((key) => !programsBeforeBoss.has(key)),
     };
   }, MAX_QUEST3_TRIANGLES);
   await snap('05-xr-wave12-boss-blockout.jpg');
+
+  // Every shader the models, VFX and health bars use in combat must already be compiled when
+  // the load veil lifts. A program linked in play hitches the frame it links in.
+  record(
+    'xr-wave-links-no-shader-programs',
+    wave1AndChevronCheck.newProgramsInWave.length === 0 &&
+      xrCombatCapture.newProgramsInBoss.length === 0,
+    {
+      wave1: wave1AndChevronCheck.newProgramsInWave,
+      boss: xrCombatCapture.newProgramsInBoss,
+    },
+  );
 
   record(
     'xr-wave12-boss-blockout',
