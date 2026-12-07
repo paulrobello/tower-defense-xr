@@ -3,7 +3,7 @@ import * as THREE from 'three';
 import { createSpatialAudioEngine, type SpatialAudioEngine } from './audio/engine.ts';
 import { readRecordedGameCue } from './audio/recorded-game-sfx.ts';
 import { GAMEPLAY_OBJECT_SCALE, RIFT_PORTAL_SPEC } from './content/index.ts';
-import { type ActionBus, createActionBus } from './core/action-bus.ts';
+import { type ActionBus, createActionBus, type Vec3 } from './core/action-bus.ts';
 import { createSeededStreams, resolveSeed } from './core/prng.ts';
 import { createGameStateMachine, type GameStateMachine } from './core/state.ts';
 import {
@@ -14,6 +14,7 @@ import {
 import { createDesktopCommandStrip } from './desktop/command-strip.ts';
 import { createDesktopControls, type DesktopControls } from './desktop/controls.ts';
 import { createRoomMeshFlightTest, createRoomMeshFloorHeight } from './mr/flight-collision.ts';
+import { createScannedFloorProbe } from './mr/floor-probe.ts';
 import {
   createOcclusionController,
   type OcclusionController,
@@ -30,6 +31,7 @@ import {
   emptyXrCpuMs,
   type PerfRecorder,
   XR_CPU_STAGES,
+  type XrFloorStanding,
   type XrFrameDiagnostic,
   type XrRoomWorkload,
 } from './perf/recorder.ts';
@@ -176,6 +178,12 @@ function summarizeRoomWorkload(surfaces: readonly RoomSurface[]): XrRoomWorkload
     depthM: Number.isFinite(maxZ - minZ) ? Math.round((maxZ - minZ) * 100) / 100 : null,
   };
 }
+
+// Half the width of the Core Bastion model and of a turret, at gameplay scale.
+const CORE_FOOTPRINT_RADIUS_M = 0.22;
+const TURRET_FOOTPRINT_RADIUS_M = 0.05;
+const FLOOR_TURRET_SAMPLES = 4;
+const roundMm = (value: number): number => Math.round(value * 1000) / 1000;
 
 function toPortalApertures(portals: readonly PortalAnchor[]): PortalAperture[] {
   const defaultRx = RIFT_PORTAL_SPEC.apertureWidthM * 0.5;
@@ -1175,7 +1183,46 @@ export function mountApp(container: HTMLElement): AppRuntime {
   }
 
   let diagnosticRevision = roomModel.revision;
+  const scannedFloor = createScannedFloorProbe(roomModel);
+  const floorStanding = (
+    position: Readonly<Vec3>,
+    radius: number,
+    surface: string,
+  ): XrFloorStanding => ({
+    baseY: roundMm(position.y),
+    meshY: scannedFloor({ x: position.x, y: position.y, z: position.z, radius }),
+    surface,
+  });
+  let lastFloorKey = '';
+  /** The Core and the turrets clamped to an upward-facing surface, with a key that moves with them. */
+  const floorTargets = () => {
+    const anchor = calibration.coreAnchor;
+    const turrets = currentSim
+      .getState()
+      .turrets.filter((turret) => turret.mountProfile === 'surface-clamp' && turret.normal.y > 0.7)
+      .slice(0, FLOOR_TURRET_SAMPLES);
+    const spot = ({ x, y, z }: Readonly<Vec3>): string => `${x},${y},${z}`;
+    return {
+      key: `${spot(anchor.position)}|${turrets.map((turret) => spot(turret.position)).join('|')}`,
+      core: () => floorStanding(anchor.position, CORE_FOOTPRINT_RADIUS_M, anchor.surfaceKind),
+      turrets: () =>
+        turrets.map((turret) =>
+          floorStanding(turret.position, TURRET_FOOTPRINT_RADIUS_M, turret.surfaceKind ?? 'none'),
+        ),
+    };
+  };
   let roomWorkload = summarizeRoomWorkload(roomModel.surfaces);
+  /** Refreshes the room summary when tracked meshes change or a model moves on the floor. */
+  const refreshRoomWork = (force: boolean): void => {
+    const targets = floorTargets();
+    if (!force && targets.key === lastFloorKey) return;
+    lastFloorKey = targets.key;
+    roomWorkload = {
+      ...summarizeRoomWorkload(roomModel.surfaces),
+      floor: { core: targets.core(), turrets: targets.turrets() },
+    };
+  };
+  refreshRoomWork(true);
   const unsubFrame = shell.onFrame((dt, timeMs, frame) => {
     const captureXr = shell.xr.presenting;
     const updateStarted = captureXr ? performance.now() : 0;
@@ -1319,10 +1366,8 @@ export function mountApp(container: HTMLElement): AppRuntime {
       xrCpuMs.roomGeometry = roomGeometryMs;
       roomGeometryMs = 0;
       const roomUpdates = roomModel.revision - diagnosticRevision;
-      if (roomUpdates !== 0) {
-        diagnosticRevision = roomModel.revision;
-        roomWorkload = summarizeRoomWorkload(roomModel.surfaces);
-      }
+      refreshRoomWork(roomUpdates !== 0);
+      if (roomUpdates !== 0) diagnosticRevision = roomModel.revision;
       const occ = occlusion.state;
       xrDiagnostic = {
         cpuMs: xrCpuMs,

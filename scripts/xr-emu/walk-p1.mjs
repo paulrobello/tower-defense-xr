@@ -853,6 +853,23 @@ try {
       );
     }
 
+    // The perf trace records where the Core and each floor turret stand against the scanned floor.
+    const floorStandings = await page.evaluate(async () => {
+      await window.__xrEmu.frames(80);
+      const trace = window.__riftBastionPerf.snapshot();
+      const xrSecond = trace.seconds.filter((second) => second.mode === 'xr').at(-1);
+      return xrSecond?.xrDiagnostic?.workload?.room?.floor ?? null;
+    });
+    record(
+      'xr-perf-trace-records-floor-standings',
+      floorStandings !== null &&
+        typeof floorStandings.core?.baseY === 'number' &&
+        'meshY' in floorStandings.core &&
+        Array.isArray(floorStandings.turrets) &&
+        floorStandings.turrets.some((standing) => standing.surface === 'floor'),
+      floorStandings,
+    );
+
     // 3. Push thumbstick to detach into hover-pod mode (0.8–5.0 m) & place mid-air hover-pod turret
     const hoverPreview = await page.evaluate(async () => {
       const app = window.__riftBastionApp;

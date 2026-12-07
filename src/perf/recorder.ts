@@ -38,6 +38,24 @@ export interface XrRoomWorkload {
   readonly meshTriangles: number;
   readonly widthM: number | null;
   readonly depthM: number | null;
+  /** Where the Core and the turrets on upward-facing surfaces stand against the scanned floor. */
+  readonly floor?: XrFloorStandings;
+}
+
+/** One model's base height against the scanned surface under its footprint. */
+export interface XrFloorStanding {
+  /** Height the model is placed at. */
+  readonly baseY: number;
+  /** Highest scanned surface within reach under the footprint; `null` when no tracker mesh lies there. */
+  readonly meshY: number | null;
+  /** Kind of surface the model was placed on. */
+  readonly surface: string;
+}
+
+export interface XrFloorStandings {
+  readonly core: XrFloorStanding | null;
+  /** Up to four turrets clamped to an upward-facing surface. */
+  readonly turrets: readonly XrFloorStanding[];
 }
 
 export interface XrFrameWorkload {
