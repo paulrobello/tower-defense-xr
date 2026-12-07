@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { chromium } from 'playwright';
 import { assertRealGpu, getGpuLaunchOptions, probeGpu } from '../../e2e/gpu-args.ts';
+import { getTurretBuildCost } from '../../src/content/turrets.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '../..');
@@ -36,6 +37,8 @@ const { values: opts } = parseArgs({
 
 const SEATED_HEAD_Y = 1.2;
 const MAX_QUEST3_DRAW_CALLS = 200;
+// Both eyes land in one set of render stats; hold their total to the per-eye budget.
+const MAX_QUEST3_TRIANGLES = 350_000;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -422,19 +425,41 @@ try {
 
     const placed = app.sim.getState().turrets.find((t) => t.kind === 'autocannon');
     const blockout = placed ? app.blockouts.turrets.get(placed.id) : undefined;
+    const asset = blockout?.group.getObjectByName(`aaa-turret-${placed.id}`);
+    const visibleMount = (name) => {
+      let visible = false;
+      if (blockout?.group.visible) {
+        asset?.traverseVisible((node) => {
+          if (node.name === name && node.isMesh) visible = true;
+        });
+      }
+      return visible;
+    };
     return {
       ghostBeforeTrigger,
       placedId: placed?.id ?? null,
       mountProfile: placed?.mountProfile ?? null,
       surfaceKind: placed?.surfaceKind ?? null,
       position: placed?.position ?? null,
-      clampGroupVisible: blockout?.clampMountGroup.visible ?? false,
-      hoverGroupVisible: blockout?.hoverPodGroup.visible ?? true,
+      clampGroupVisible: asset
+        ? visibleMount('turret-clamp-hub')
+        : (blockout?.clampMountGroup.visible ?? false),
+      hoverGroupVisible: asset
+        ? visibleMount('turret-hover-repulsor-core')
+        : (blockout?.hoverPodGroup.visible ?? true),
     };
   });
 
   // 1b. Select `build:rail-sniper` via live Radial Build Wheel, push thumbstick to detach into
-  //     mid-air `hover-pod` mode, and pull trigger to deploy
+  //     mid-air `hover-pod` mode, and pull trigger to deploy. Fund it first: the rail sniper costs
+  //     more than the credits left after the autocannon, and an unaffordable wedge is disabled, so
+  //     the wheel would stay open.
+  await page.evaluate(async (amount) => {
+    const emu = window.__xrEmu;
+    const { app } = emu.ctx();
+    app.debugGrantCredits(amount);
+    await emu.frames(2);
+  }, getTurretBuildCost('rail-sniper'));
   const radialRailSniper = await selectBuildActionFromRadialWheel('build:rail-sniper');
 
   const placeRailHoverPod = await page.evaluate(async () => {
@@ -484,13 +509,27 @@ try {
 
     const placed = app.sim.getState().turrets.find((t) => t.kind === 'rail-sniper');
     const blockout = placed ? app.blockouts.turrets.get(placed.id) : undefined;
+    const asset = blockout?.group.getObjectByName(`aaa-turret-${placed.id}`);
+    const visibleMount = (name) => {
+      let visible = false;
+      if (blockout?.group.visible) {
+        asset?.traverseVisible((node) => {
+          if (node.name === name && node.isMesh) visible = true;
+        });
+      }
+      return visible;
+    };
     return {
       ghostBeforeTrigger,
       placedId: placed?.id ?? null,
       mountProfile: placed?.mountProfile ?? null,
       position: placed?.position ?? null,
-      hoverGroupVisible: blockout?.hoverPodGroup.visible ?? false,
-      clampGroupVisible: blockout?.clampMountGroup.visible ?? true,
+      hoverGroupVisible: asset
+        ? visibleMount('turret-hover-repulsor-core')
+        : (blockout?.hoverPodGroup.visible ?? false),
+      clampGroupVisible: asset
+        ? visibleMount('turret-clamp-hub')
+        : (blockout?.clampMountGroup.visible ?? true),
       totalTurrets: app.sim.getState().turrets.length,
     };
   });
@@ -650,7 +689,7 @@ try {
   //    + `debugSpawnBoss`), assert Boss blockout renders cleanly, check
   //    render-pass order and `draws <= 200` / `zero console errors`
   // =========================================================================
-  xrCombatCapture = await page.evaluate(async () => {
+  xrCombatCapture = await page.evaluate(async (maxTriangles) => {
     const emu = window.__xrEmu;
     const { renderer, app } = emu.ctx();
     if (!renderer || !app) throw new Error('Missing renderer or app');
@@ -724,12 +763,12 @@ try {
         drawCalls: renderInfo.calls,
         maxAllowedDrawCalls: 200,
         triangles: renderInfo.triangles,
-        maxAllowedTriangles: 150000,
+        maxAllowedTriangles: maxTriangles,
         xrPassesRecorded: emu.passes.length,
         latestPerfDrawsMax: perfSnap.current?.drawsMax ?? null,
       },
     };
-  });
+  }, MAX_QUEST3_TRIANGLES);
   await snap('05-xr-wave12-boss-blockout.jpg');
 
   record(
@@ -769,7 +808,7 @@ try {
     'xr-draw-call-budget',
     budget.drawCalls > 0 &&
       budget.drawCalls <= MAX_QUEST3_DRAW_CALLS &&
-      budget.triangles <= 150000 &&
+      budget.triangles <= MAX_QUEST3_TRIANGLES &&
       budget.xrPassesRecorded >= 20,
     budget,
   );
