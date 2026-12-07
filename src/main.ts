@@ -466,6 +466,9 @@ export function mountApp(container: HTMLElement): AppRuntime {
       blockouts.syncFromSim(currentSim.getState(), [], 0, shell.camera);
     }
   });
+  // Parts that only build their visuals later add a staging function here. Whatever they stage
+  // is in the scene while the veil compiles shaders, so nothing links a program in play.
+  const shaderStagers: Array<() => () => void> = [];
   void assets
     .loadAll()
     .then(async (ok) => {
@@ -474,7 +477,9 @@ export function mountApp(container: HTMLElement): AppRuntime {
         return;
       }
       await tacticalAtlas.get();
+      const unstagers = shaderStagers.map((stage) => stage());
       await assets.precompile(shell.renderer, shell.scene, shell.camera, { occlusion });
+      for (const unstage of unstagers) unstage();
     })
     .catch(() => shell.overlay.setLoadStatus?.('Game assets failed to load. Reload to try again.'));
 
@@ -493,6 +498,7 @@ export function mountApp(container: HTMLElement): AppRuntime {
       audio.play('invalid-placement', { position: pos });
     },
   });
+  shaderStagers.push(placement.stageShaders);
   // BlockoutRenderer renders the articulated tier-specific turrets; keep placement records for ray picking
   placement.placedTurretsGroup.visible = false;
 

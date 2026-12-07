@@ -1214,4 +1214,22 @@ describe('Surface-relative & Core-relative anchor tracking sync and XR controlle
 
     ghost.dispose();
   });
+
+  it('stages one controller ray for the load veil and takes it down again', () => {
+    const scene = new THREE.Scene();
+    const placement = createTurretPlacementController({
+      roomModel: createVirtualRoomModel(),
+      scene,
+      initialCredits: 1000,
+    });
+
+    const unstage = placement.stageShaders();
+    expect(scene.getObjectByName('placement-ray-beam')).toBeDefined();
+    expect(scene.getObjectByName('placement-ray-contact')).toBeDefined();
+
+    unstage();
+    expect(scene.getObjectByName('placement-ray-beam')).toBeUndefined();
+    expect(scene.getObjectByName('placement-ray-contact')).toBeUndefined();
+    placement.dispose();
+  });
 });

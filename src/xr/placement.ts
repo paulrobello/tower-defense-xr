@@ -328,6 +328,8 @@ export interface TurretPlacementController {
   adjustHoverDepth(deltaDepthM: number): number;
   setHoverDepth(depthM: number): number;
   resnapToSurface(): void;
+  /** Puts one controller ray in the scene for the load veil to compile, and returns the undo. */
+  stageShaders(): () => void;
   toggleHoverMode(): TurretMountProfileId;
   raycastSurface(
     rayOrigin: Readonly<Vec3>,
@@ -2284,6 +2286,24 @@ export function createTurretPlacementController(
     pickPlacedTurretHit,
     pickPlacedTurret(rayOrigin, rayDirection) {
       return pickPlacedTurretHit(rayOrigin, rayDirection)?.record ?? null;
+    },
+    stageShaders() {
+      // The toolkit builds a controller's ray the first time that controller reports one, which
+      // in play is the moment a session starts. One staged ray lets the load veil compile that
+      // shader early; the next real update drops anything left over.
+      placementRays?.update([
+        {
+          source: { handedness: 'left' } as XRInputSource,
+          origin: new THREE.Vector3(0, 0, 0),
+          direction: new THREE.Vector3(0, 0, -1),
+          distance: 0.5,
+          contact: true,
+          valid: true,
+        },
+      ]);
+      const staged = placementRays?.group.getObjectByName('placement-ray-left');
+      if (staged) staged.visible = false;
+      return () => staged?.removeFromParent();
     },
     subscribe(listener) {
       listeners.add(listener);
