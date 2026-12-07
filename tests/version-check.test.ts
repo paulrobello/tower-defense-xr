@@ -560,6 +560,13 @@ describe('build-version script', () => {
     expect(isValidBuildId(currentBuildId(root))).toBe(true);
   });
 
+  it('changes the id when the pinned toolkit changes', () => {
+    write('toolkit-release.json', JSON.stringify({ repo: 'owner/toolkit', sha: 'a'.repeat(40) }));
+    const firstPin = sourceFingerprint(root);
+    write('toolkit-release.json', JSON.stringify({ repo: 'owner/toolkit', sha: 'b'.repeat(40) }));
+    expect(sourceFingerprint(root)).not.toBe(firstPin);
+  });
+
   it('content hash covers bundles, version and public files', () => {
     const bundle = { 'a.js': { type: 'chunk', code: 'x' } };
     const base = computeContentHash(bundle, '1.0.0', join(root, 'public'));

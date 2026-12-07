@@ -55,12 +55,13 @@ export function packageVersion(root = projectRoot): string {
 
 /**
  * Deterministic fingerprint of everything that can change what a user runs: the package version,
- * entry HTML, sources, lockfile and every file under `public/` (so an asset-only update changes it).
+ * entry HTML, sources, lockfile, the toolkit pin (a re-pin changes the bundle without touching the
+ * lockfile) and every file under `public/` (so an asset-only update changes it).
  */
 export function sourceFingerprint(root = projectRoot): string {
   const hash = createHash('sha256');
   hash.update(`version:${packageVersion(root)}\0`);
-  for (const file of ['index.html', 'bun.lock']) {
+  for (const file of ['index.html', 'bun.lock', 'toolkit-release.json']) {
     const path = join(root, file);
     if (existsSync(path)) hash.update(`file:${file}\0`).update(readFileSync(path)).update('\0');
   }
