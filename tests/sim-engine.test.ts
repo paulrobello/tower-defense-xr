@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createActionBus } from '../src/core/action-bus.ts';
+import { samplePathAtDistance } from '../src/nav/graph.ts';
 import {
   type CombatSimulation,
   computeEffectiveDamageMultiplier,
@@ -1132,5 +1133,133 @@ describe('P2-T4 Deterministic 60 Hz Combat Simulation Engine & 3D Spatial Hash',
     const result = sim.tick();
     expect(result.events.some((e) => e.type === 'turret-destroyed')).toBe(true);
     expect(sim.getTurret('frontline')).toBeUndefined();
+  });
+
+  // The default room: every ground enemy leaves its portal on the north wall and climbs down to
+  // the floor before it walks to the Core.
+  function crawlerRoomWithTurretAtTheFoot() {
+    const sim = createCombatSimulation({ seed: 917, startingCredits: 5000 });
+    sim.launchWave();
+    void sim.runTicks(1);
+    const scout = sim.debugSpawnEnemy('skitter-crawler', { hp: 1e9 });
+    const path = sim.getEnemy(scout.id)?.path;
+    if (!path) throw new Error('missing path');
+    let foot: Vec3 | null = null;
+    for (let distance = 0; distance <= path.totalLength; distance += 0.02) {
+      const sample = samplePathAtDistance(path, distance);
+      if (sample.locomotionMode === 'floor') {
+        foot = sample.position;
+        break;
+      }
+    }
+    if (!foot) throw new Error('the descent never reaches the floor');
+    sim.placeTurret({
+      id: 'foot',
+      kind: 'autocannon',
+      position: foot,
+      mountProfile: 'surface-clamp',
+      surfaceKind: 'floor',
+    });
+    const turret = sim.getTurret('foot');
+    if (!turret) throw new Error('missing turret');
+    turret.hp = 1e9;
+    return { sim, scout };
+  }
+
+  function living(sim: CombatSimulation, id: string) {
+    const enemy = sim.getEnemy(id);
+    if (!enemy) throw new Error(`enemy ${id} is gone`);
+    return enemy;
+  }
+
+  function expectSpreadOnFloor(positions: readonly Vec3[]): void {
+    for (const [index, first] of positions.entries()) {
+      for (const second of positions.slice(index + 1)) {
+        expect(Math.hypot(first.x - second.x, first.z - second.z)).toBeGreaterThanOrEqual(0.2);
+      }
+    }
+  }
+
+  it('lets a crawler reach the floor before it stops for a turret at the foot of its descent', () => {
+    const { sim, scout } = crawlerRoomWithTurretAtTheFoot();
+
+    let stopped: { y: number; mode: string } | null = null;
+    for (let tick = 0; tick < 600; tick += 1) {
+      sim.tick();
+      const enemy = sim.getEnemy(scout.id);
+      if (!enemy) break;
+      if (enemy.attackingTurretId) {
+        stopped = { y: enemy.position.y, mode: enemy.locomotionMode };
+        break;
+      }
+    }
+
+    expect(stopped).not.toBeNull();
+    expect(stopped?.mode).toBe('floor');
+    expect(stopped?.y).toBeCloseTo(0, 3);
+  });
+
+  it('spreads ground enemies that stop for the same turret', () => {
+    const { sim } = crawlerRoomWithTurretAtTheFoot();
+    const ids = [0, 1, 2].map(() => sim.debugSpawnEnemy('skitter-crawler', { hp: 1e9 }).id);
+
+    void sim.runTicks(1200);
+
+    expectSpreadOnFloor(ids.map((id) => living(sim, id).position));
+  });
+
+  it('spreads ground enemies that stop at the Core without leaving the shield', () => {
+    const sim = createCombatSimulation({ seed: 917 });
+    sim.launchWave();
+    void sim.runTicks(1);
+    const core = sim.navGraph.corePosition;
+    const ids = [0, 1, 2].map(() => sim.debugSpawnEnemy('skitter-crawler', { hp: 1e9 }).id);
+    const distanceToCore = (id: string): number => {
+      const { position } = living(sim, id);
+      return Math.hypot(position.x - core.x, position.y - core.y, position.z - core.z);
+    };
+
+    // Run until every one of them has reached the shield, then let them settle.
+    for (
+      let tick = 0;
+      tick < 1500 && !ids.every((id) => living(sim, id).attackingCore);
+      tick += 1
+    ) {
+      sim.tick();
+    }
+    expect(ids.every((id) => living(sim, id).attackingCore)).toBe(true);
+    const stoppedAt = ids.map(distanceToCore);
+    void sim.runTicks(300);
+
+    // They hold the ring they stopped on, and no two share a point on it.
+    for (const [index, id] of ids.entries()) {
+      expect(living(sim, id).attackingCore).toBe(true);
+      expect(distanceToCore(id)).toBeCloseTo(stoppedAt[index] ?? 0, 3);
+    }
+    expectSpreadOnFloor(ids.map((id) => living(sim, id).position));
+  });
+
+  it('replays identically with the spread, and spreads nothing that is still walking', () => {
+    const run = () => {
+      const sim = createCombatSimulation({ seed: 917 });
+      sim.launchWave();
+      void sim.runTicks(1);
+      const ids = [0, 1, 2].map(() => sim.debugSpawnEnemy('skitter-crawler', { hp: 1e9 }).id);
+      void sim.runTicks(200);
+      const walking = ids.map((id) => ({ ...living(sim, id).position }));
+      void sim.runTicks(900);
+      return {
+        walking,
+        resting: ids.map((id) => ({ ...living(sim, id).position })),
+        state: sim.getState(),
+      };
+    };
+    const firstRun = run();
+    const secondRun = run();
+
+    expect(secondRun.resting).toEqual(firstRun.resting);
+    expect(secondRun.state).toEqual(firstRun.state);
+    // Three enemies spawned together walk the same path in step: nothing pushes them apart yet.
+    for (const position of firstRun.walking) expect(position).toEqual(firstRun.walking[0]);
   });
 });

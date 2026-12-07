@@ -131,6 +131,12 @@ import { SpatialHash3D } from './spatial-hash.ts';
 export const SIM_FIXED_DT = 1 / 60;
 /** Core contact cadence for non-suicide enemies that hold the shield perimeter. */
 const CORE_ATTACK_INTERVAL_SEC = 1.0;
+/**
+ * Ground enemies that stop for the same target stand at least this far apart, stepping aside at
+ * this walking speed. Nothing here is random, so a replay stays identical.
+ */
+const RESTING_SEPARATION_M = 0.22;
+const RESTING_SEPARATION_SPEED_MPS = 0.6;
 export const SIM_TICK_RATE_HZ = 60;
 
 /** Canonical content table aliases for simulation consumers. */
@@ -2348,7 +2354,61 @@ export function createCombatSimulation(config: CombatSimulationConfig = {}): Com
     }
   }
 
+  // Ground enemies that stop for the same target would stand on one path point. Neighbours closer
+  // than RESTING_SEPARATION_M step apart, a short walk per tick: sideways when they stopped for a
+  // turret, and around the Core when they hold its shield.
+  function separateStoppedCrawlers(dt: number): void {
+    const step = RESTING_SEPARATION_SPEED_MPS * dt;
+    const resting = enemies.filter(
+      (enemy) =>
+        enemy.hp > 0 &&
+        enemy.locomotionMode === 'floor' &&
+        (enemy.attackingCore || enemy.attackingTurretId !== null),
+    );
+    for (let i = 0; i < resting.length; i += 1) {
+      for (let j = i + 1; j < resting.length; j += 1) {
+        const first = resting[i];
+        const second = resting[j];
+        let dx = second.position.x - first.position.x;
+        let dz = second.position.z - first.position.z;
+        let distance = Math.hypot(dx, dz);
+        if (distance >= RESTING_SEPARATION_M) continue;
+        if (distance < 1e-6) {
+          // One path point: part them along an angle fixed by their order in the list.
+          const angle = (i + 1) * 2.4;
+          dx = Math.cos(angle);
+          dz = Math.sin(angle);
+          distance = 1;
+        }
+        const push = Math.min(step, (RESTING_SEPARATION_M - distance) / 2);
+        stepAside(first, -dx / distance, -dz / distance, push);
+        stepAside(second, dx / distance, dz / distance, push);
+      }
+    }
+  }
+
+  function stepAside(enemy: SimEnemy, dirX: number, dirZ: number, distance: number): void {
+    if (!enemy.attackingCore) {
+      enemy.position.x += dirX * distance;
+      enemy.position.z += dirZ * distance;
+      return;
+    }
+    const core = currentNavGraph.corePosition;
+    const radialX = enemy.position.x - core.x;
+    const radialZ = enemy.position.z - core.z;
+    const radius = Math.hypot(radialX, radialZ);
+    if (radius < 1e-6) return;
+    // Slide along the shield ring, the way that moves this enemy away from its neighbour.
+    const tangentX = -radialZ / radius;
+    const tangentZ = radialX / radius;
+    const sign = tangentX * dirX + tangentZ * dirZ >= 0 ? 1 : -1;
+    const angle = Math.atan2(radialZ, radialX) + (sign * distance) / radius;
+    enemy.position.x = core.x + Math.cos(angle) * radius;
+    enemy.position.z = core.z + Math.sin(angle) * radius;
+  }
+
   function stepEnemiesAndAbilities(dt: number): void {
+    separateStoppedCrawlers(dt);
     // Snapshot current enemies list so add-spawns during iteration are stable
     const currentEnemies = [...enemies];
 
@@ -2415,7 +2475,10 @@ export function createCombatSimulation(config: CombatSimulationConfig = {}): Com
 
       let targetTurret: SimTurret | undefined;
       let targetDistance = Infinity;
-      if (!enemy.isBoss && !def.disruptorAbility && !enemy.attackingCore) {
+      // A crawler still coming down a wall keeps coming down; it attacks turrets from the floor.
+      const onGroundOrAirborne =
+        enemy.locomotionMode !== 'climb' && enemy.locomotionMode !== 'drop';
+      if (onGroundOrAirborne && !enemy.isBoss && !def.disruptorAbility && !enemy.attackingCore) {
         const radius = rangedAttackRangeM ?? 0.45;
         for (const turret of turretSpatialHash.queryRadius(enemy.position, radius)) {
           const distance = distanceVec3(enemy.position, turret.position);
