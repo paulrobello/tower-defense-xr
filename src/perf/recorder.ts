@@ -5,6 +5,10 @@ export const PERF_STORAGE_KEY = 'rift-bastion:perf-trace';
 export const PERF_FLOOR_FPS = 50;
 export const DEFAULT_TARGET_HZ = 60;
 export const HITCH_BUDGET_FACTOR = 1.5;
+// Frames further apart than this mean the page was suspended, such as a headset sleeping without
+// a visibility event, not that the app stalled. Shorter gaps stay zero-FPS seconds so a real
+// freeze still counts against the floor.
+const SUSPENDED_GAP_MS = 10_000;
 
 export const DEFAULT_RETENTION_LIMITS = Object.freeze({
   maxSeconds: 1800,
@@ -218,9 +222,9 @@ export interface PerfRecorder {
   /**
    * Ends the current timing segment (e.g., on visibility loss or XR session entry/exit).
    * Any in-progress partial second is archived into `partialSeconds` and never mixed into
-   * complete 1-second buckets.
+   * complete 1-second buckets. `detail` overrides the reason in the recorded event.
    */
-  endSegment(reason: string, timeMs?: number): FrameBucket | null;
+  endSegment(reason: string, timeMs?: number, detail?: string): FrameBucket | null;
   /** Alias for `endSegment` for compatibility with visibility/lifecycle hooks. */
   pause(reason: string, timeMs?: number): FrameBucket | null;
   onVisibilityChange(visible: boolean, timeMs?: number): void;
@@ -232,6 +236,12 @@ export interface PerfRecorder {
    */
   mark(kind: PerfEventKind | string, detail?: string, timeMs?: number, flush?: boolean): PerfEvent;
   snapshot(): PerfTraceExport;
+  /**
+   * Floor totals over the complete seconds of this page load in the mode being recorded. In XR
+   * they start again at each XR entry, so the badge reports the visit in progress rather than
+   * every second the stored trace has kept.
+   */
+  getSessionStats(): PerfFloorStats;
   getLatestCompleteSecond(): FrameBucket | null;
   getLatestBucket(): FrameBucket | null;
   exportJson(pretty?: boolean): string;
@@ -612,6 +622,8 @@ export function createPerfRecorder(options: PerfRecorderOptions = {}): PerfRecor
   let lastPersistMs = -Infinity;
   let persistTimer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
+  let lastMode: PerfMode = 'desktop';
+  let xrEntrySegmentId: number | null = null;
 
   const currentRetention = (): PerfRetentionMeta => ({
     ...limits,
@@ -855,7 +867,7 @@ export function createPerfRecorder(options: PerfRecorderOptions = {}): PerfRecor
     persistTimer = setTimeout(flush, 0);
   };
 
-  const endSegment = (reason: string, timeMs?: number): FrameBucket | null => {
+  const endSegment = (reason: string, timeMs?: number, detail?: string): FrameBucket | null => {
     const stamp =
       timeMs !== undefined && Number.isFinite(timeMs) ? timeMs : (previousMs ?? nowMonotonicMs());
     let partial: FrameBucket | null = null;
@@ -874,7 +886,7 @@ export function createPerfRecorder(options: PerfRecorderOptions = {}): PerfRecor
         segmentId,
         kind: 'segment-end',
         label: `segment-end:${reason}`,
-        detail: reason,
+        detail: detail ?? reason,
         timeMs: roundMs(stamp),
         wallMs: nowWallMs(),
       });
@@ -921,6 +933,11 @@ export function createPerfRecorder(options: PerfRecorderOptions = {}): PerfRecor
         paused = false;
         activeBucket = null;
         previousMs = null;
+      }
+
+      lastMode = ctx.mode;
+      if (previousMs !== null && timeMs - previousMs > SUSPENDED_GAP_MS) {
+        endSegment('time-gap', previousMs, `${Math.round(timeMs - previousMs)}ms`);
       }
 
       if (previousMs === null || !Number.isFinite(previousMs) || timeMs <= previousMs) {
@@ -1021,6 +1038,7 @@ export function createPerfRecorder(options: PerfRecorderOptions = {}): PerfRecor
     },
     onXrSessionStart(timeMs) {
       endSegment('xr-enter', timeMs);
+      xrEntrySegmentId = segmentId;
     },
     onXrSessionEnd(timeMs) {
       endSegment('xr-exit', timeMs);
@@ -1045,6 +1063,18 @@ export function createPerfRecorder(options: PerfRecorderOptions = {}): PerfRecor
       return event;
     },
     snapshot,
+    getSessionStats() {
+      const sinceSegment = lastMode === 'xr' ? xrEntrySegmentId : null;
+      return computePerfFloorStats(
+        seconds.filter(
+          (bucket) =>
+            bucket.sessionId === sessionId &&
+            bucket.mode === lastMode &&
+            (sinceSegment === null || bucket.segmentId >= sinceSegment),
+        ),
+        floorFps,
+      );
+    },
     getLatestCompleteSecond() {
       return seconds.length > 0 ? seconds[seconds.length - 1] : null;
     },

@@ -14,6 +14,7 @@ import type { SettingsStore } from '../settings/store';
 import {
   type FrameBucket,
   PERF_FLOOR_FPS,
+  type PerfFloorStats,
   type PerfMode,
   type PerfRecorder,
   type PerfTraceExport,
@@ -88,31 +89,34 @@ function formatHz(bucket: FrameBucket): string {
   return `${Math.round(bucket.requestedHz)}/${rep}Hz`;
 }
 
-function formatXrDetails(bucket: FrameBucket | null, trace: PerfTraceExport): string {
+function formatXrDetails(
+  bucket: FrameBucket | null,
+  stats: PerfFloorStats,
+  floorFps: number,
+): string {
   if (!bucket) return 'p95 -- ms | worst -- ms\ndraws -- | tris -- | floor --';
   const low =
-    trace.stats.lowestCompleteSecondFps !== null
-      ? `${Math.round(trace.stats.lowestCompleteSecondFps)}`
-      : '--';
+    stats.lowestCompleteSecondFps !== null ? `${Math.round(stats.lowestCompleteSecondFps)}` : '--';
   const line1 = `p95 ${bucket.p95Ms.toFixed(1)}ms | worst ${bucket.worstMs.toFixed(1)}ms | ${formatHz(bucket)}`;
-  const line2 = `${bucket.draws} draws | ${formatTriangles(bucket.triangles)} tris | ${formatTier(bucket)} | min ${low} (<${trace.floorFps}:${trace.stats.secondsBelowFloor}s)`;
+  const line2 = `${bucket.draws} draws | ${formatTriangles(bucket.triangles)} tris | ${formatTier(bucket)} | min ${low} (<${floorFps}:${stats.secondsBelowFloor}s)`;
   return `${line1}\n${line2}`;
 }
 
-function formatDesktopBadge(bucket: FrameBucket | null, trace: PerfTraceExport): string {
+function formatDesktopBadge(
+  bucket: FrameBucket | null,
+  stats: PerfFloorStats,
+  floorFps: number,
+): string {
   if (!bucket) return 'FPS -- | awaiting frames';
   const fps = Math.round(bucket.fps);
   const low =
-    trace.stats.lowestCompleteSecondFps !== null
-      ? `${Math.round(trace.stats.lowestCompleteSecondFps)}`
-      : '--';
-  const floorTag =
-    bucket.complete && bucket.fps < trace.floorFps ? ` | <${trace.floorFps} FLOOR` : '';
+    stats.lowestCompleteSecondFps !== null ? `${Math.round(stats.lowestCompleteSecondFps)}` : '--';
+  const floorTag = bucket.complete && bucket.fps < floorFps ? ` | <${floorFps} FLOOR` : '';
   return [
     `${fps} FPS (${formatHz(bucket)})${floorTag}`,
     `p95 ${bucket.p95Ms.toFixed(1)}ms · worst ${bucket.worstMs.toFixed(1)}ms`,
     `${bucket.draws} draws · ${formatTriangles(bucket.triangles)} tris · ${formatTier(bucket)}`,
-    `min ${low} fps · <${trace.floorFps}: ${trace.stats.secondsBelowFloor}s`,
+    `min ${low} fps · <${floorFps}: ${stats.secondsBelowFloor}s`,
   ].join('\n');
 }
 
@@ -225,6 +229,7 @@ export function createPerfHud(
 
   const renderReadout = (): void => {
     const trace = recorder.snapshot();
+    const stats = recorder.getSessionStats();
     const bucket = recorder.getLatestCompleteSecond() ?? recorder.getLatestBucket();
     const targetHz = bucket?.reportedHz ?? bucket?.requestedHz ?? (mode === 'xr' ? 72 : 60);
 
@@ -234,13 +239,13 @@ export function createPerfHud(
       targetHz,
     });
 
-    const detailText = formatXrDetails(bucket, trace);
+    const detailText = formatXrDetails(bucket, stats, trace.floorFps);
     if (detailLabel.userData.labelText !== detailText) {
       updateScalableLabel(detailLabel, detailText);
     }
 
     if (desktopBadge) {
-      desktopBadge.textContent = formatDesktopBadge(bucket, trace);
+      desktopBadge.textContent = formatDesktopBadge(bucket, stats, trace.floorFps);
       const tone = !bucket
         ? 'unknown'
         : bucket.fps < (trace.floorFps ?? PERF_FLOOR_FPS)

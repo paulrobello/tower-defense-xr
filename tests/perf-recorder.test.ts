@@ -231,6 +231,84 @@ describe('perf/recorder', () => {
     expect(snap.hitches.some((h) => h.ms > 2500)).toBe(true);
   });
 
+  it('treats a long gap without a visibility event as time off, not zero-FPS seconds', () => {
+    const recorder = createPerfRecorder({ build: 'abc123', storage: null });
+    const ctx = makeContext({ mode: 'desktop', phase: 'title', requestedHz: 60, reportedHz: null });
+
+    // Second [0, 1000) completes at 60 fps; the next frame lands in [1000, 2000)
+    for (let i = 0; i <= 60; i += 1) {
+      recorder.recordFrame(i * (1000 / 60), ctx, 50, 40_000);
+    }
+
+    // The headset sleeps without a visibility event; the next frame arrives 428 s later
+    const closed = recorder.recordFrame(429_000, ctx, 50, 40_000);
+
+    expect(closed).toHaveLength(0);
+    const snap = recorder.snapshot();
+    expect(snap.seconds).toHaveLength(1);
+    expect(snap.stats.zeroFrameSeconds).toBe(0);
+    expect(snap.stats.worstFrameMs).toBeLessThan(100);
+    expect(snap.hitches).toHaveLength(0);
+    expect(snap.partialSeconds.at(-1)?.endReason).toBe('time-gap');
+    expect(snap.events.at(-1)?.label).toBe('segment-end:time-gap');
+    expect(snap.events.at(-1)?.detail).toBe('428000ms');
+  });
+
+  it('keeps session floor totals to this session and leaves the stored history out of them', () => {
+    const ctx = makeContext();
+    // An earlier page load on an older build left one second at 60 fps and two zero-FPS seconds
+    const older = createPerfRecorder({ build: 'old' });
+    for (let i = 0; i < 60; i += 1) {
+      older.recordFrame(i * (1000 / 60), ctx, 100, 120_000);
+    }
+    older.recordFrame(3500, ctx, 100, 120_000);
+    older.dispose();
+
+    const fresh = createPerfRecorder({ build: 'abc123' });
+    expect(fresh.snapshot().seconds).toHaveLength(3);
+    for (let i = 0; i <= 72; i += 1) {
+      fresh.recordFrame(i * (1000 / 72), ctx, 130, 175_000);
+    }
+
+    const stats = fresh.getSessionStats();
+    expect(stats.completeSeconds).toBe(1);
+    expect(stats.lowestCompleteSecondFps).toBe(72);
+    expect(stats.secondsBelowFloor).toBe(0);
+    // The stored trace keeps its history and its own totals
+    expect(fresh.snapshot().seconds).toHaveLength(4);
+    expect(fresh.snapshot().stats.secondsBelowFloor).toBe(2);
+    fresh.dispose();
+  });
+
+  it('counts XR session totals from the latest XR entry', () => {
+    const recorder = createPerfRecorder({ build: 'abc123', storage: null });
+    const desktopCtx = makeContext({ mode: 'desktop', requestedHz: 60, reportedHz: null });
+    const xrCtx = makeContext();
+
+    // One desktop second before any XR entry
+    for (let i = 0; i <= 60; i += 1) {
+      recorder.recordFrame(i * (1000 / 60), desktopCtx, 50, 40_000);
+    }
+
+    // First XR visit runs one second at 30 fps, under the floor
+    recorder.onXrSessionStart(2000);
+    for (let i = 0; i <= 30; i += 1) {
+      recorder.recordFrame(3000 + i * (1000 / 30), xrCtx, 130, 175_000);
+    }
+    recorder.onXrSessionEnd(5000);
+
+    // Second XR visit runs one second at 72 fps
+    recorder.onXrSessionStart(6000);
+    for (let i = 0; i <= 72; i += 1) {
+      recorder.recordFrame(7000 + i * (1000 / 72), xrCtx, 130, 175_000);
+    }
+
+    const stats = recorder.getSessionStats();
+    expect(stats.completeSeconds).toBe(1);
+    expect(stats.lowestCompleteSecondFps).toBe(72);
+    expect(stats.secondsBelowFloor).toBe(0);
+  });
+
   it('separates partial seconds and resets segments cleanly on visibility loss and XR transitions', () => {
     const recorder = createPerfRecorder({ build: 'abc123', storage: null });
     const desktopCtx = makeContext({ mode: 'desktop', requestedHz: 60, reportedHz: null });
@@ -476,6 +554,36 @@ describe('perf/hud', () => {
     hud.dispose();
     expect(window.__riftBastionPerf).toBeUndefined();
     expect(hud.desktopBadge?.isConnected).toBe(false);
+  });
+
+  it('prints session totals on the desktop badge, not the stored history', () => {
+    const ctx = makeContext();
+    const older = createPerfRecorder({ build: 'old' });
+    for (let i = 0; i < 60; i += 1) {
+      older.recordFrame(i * (1000 / 60), ctx, 100, 120_000);
+    }
+    older.recordFrame(3500, ctx, 100, 120_000);
+    older.dispose();
+
+    const store = createSettingsStore({
+      adapter: createMemoryStorageAdapter(),
+      search: '?perf',
+    });
+    const recorder = createPerfRecorder({ build: 'hud-test' });
+    for (let i = 0; i <= 72; i += 1) {
+      recorder.recordFrame(i * (1000 / 72), ctx, 142, 185_000);
+    }
+    const hud = createPerfHud(recorder, store, {
+      container: document.body,
+      initialMode: 'desktop',
+    });
+    hud.update(1000, true);
+
+    expect(hud.desktopBadge?.textContent).toContain('72 FPS');
+    expect(hud.desktopBadge?.textContent).toContain('min 72 fps · <50: 0s');
+
+    hud.dispose();
+    recorder.dispose();
   });
 });
 
