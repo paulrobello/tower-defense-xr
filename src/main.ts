@@ -61,6 +61,7 @@ import {
   type WaveDefinition,
 } from './sim/engine.ts';
 import { createMissionOverlay, type MissionOverlay } from './ui/mission-overlay.ts';
+import { createSettingsPanelGate } from './ui/settings-panel-gate.ts';
 import { createTacticalAtlas } from './ui/tactical-atlas.ts';
 import { createTacticalHud, type TacticalHud } from './ui/tactical-hud.ts';
 import { createThreatChevrons, type ThreatChevrons } from './ui/threat-chevrons.ts';
@@ -634,6 +635,11 @@ export function mountApp(container: HTMLElement): AppRuntime {
     setHovered: missionOverlay.setHovered,
     activate: missionOverlay.activate,
   };
+  const settingsGate = createSettingsPanelGate({
+    resultPanel: missionOverlay,
+    settings: xrSettings,
+    resultStillApplies: () => state.phase === 'victory' || state.phase === 'defeat',
+  });
 
   const desktopControls = createDesktopControls({
     actionBus: bus,
@@ -915,7 +921,7 @@ export function mountApp(container: HTMLElement): AppRuntime {
         turretInspector.setMode('desktop');
         threatChevrons.setMode('desktop');
         missionOverlay.setMode('desktop');
-        xrSettings.hide();
+        settingsGate.close();
 
         if (!desktopPlaying && state.phase === 'calibrate') {
           state.transition('title', 'xr-exit-to-launch');
@@ -963,6 +969,7 @@ export function mountApp(container: HTMLElement): AppRuntime {
       placement.cancelPlacement();
       audio.syncOpenPortals([]);
       audio.play('mission-confirm');
+      settingsGate.close();
       void missionOverlay.presentFromSim(currentSim.getState());
     } else if (change.to === 'title') {
       audio.syncOpenPortals([]);
@@ -980,13 +987,13 @@ export function mountApp(container: HTMLElement): AppRuntime {
     }),
     bus.on('menu/open-settings', () => {
       if (shell.xr.presenting) {
-        xrSettings.toggle();
+        settingsGate.toggle();
         syncTacticalHud();
       } else domSettings.toggle();
     }),
     bus.on('menu/close-settings', () => {
       domSettings.hide();
-      xrSettings.hide();
+      settingsGate.close();
       syncTacticalHud();
     }),
     bus.on('menu/play-desktop', () => {
