@@ -14,7 +14,7 @@ import {
 import { createDesktopCommandStrip } from './desktop/command-strip.ts';
 import { createDesktopControls, type DesktopControls } from './desktop/controls.ts';
 import { createRoomMeshFlightTest, createRoomMeshFloorHeight } from './mr/flight-collision.ts';
-import { createScannedFloorProbe } from './mr/floor-probe.ts';
+import { createScannedFloorProbe, createScannedFloorSettler } from './mr/floor-probe.ts';
 import {
   createOcclusionController,
   type OcclusionController,
@@ -408,6 +408,8 @@ export function mountApp(container: HTMLElement): AppRuntime {
   shell.scene.add(calibrationPreview.group);
 
   const initialHeadsetPose = extractHeadsetPoseFromObject(shell.camera);
+  const settleCoreOnFloor = createScannedFloorSettler(roomModel, CORE_FOOTPRINT_RADIUS_M);
+  const settleTurretOnFloor = createScannedFloorSettler(roomModel, TURRET_FOOTPRINT_RADIUS_M);
   const calibration = createCalibrationController({
     roomModel,
     settingsStore: settings,
@@ -415,6 +417,7 @@ export function mountApp(container: HTMLElement): AppRuntime {
     gameState: state,
     initialHeadsetPose,
     preview: calibrationPreview,
+    settleOnFloor: settleCoreOnFloor,
     pickCoreSupport: (origin, direction) =>
       placement.raycastSurface(origin, direction, isCoreSupportSurface),
   });
@@ -485,6 +488,7 @@ export function mountApp(container: HTMLElement): AppRuntime {
     actionBus: bus,
     getCredits: () => currentSim.getState().credits,
     initialActive: false,
+    settleOnFloor: settleTurretOnFloor,
     onPlacementRejected: (_reason, pos) => {
       audio.play('invalid-placement', { position: pos });
     },

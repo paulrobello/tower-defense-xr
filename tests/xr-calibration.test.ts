@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { createActionBus } from '../src/core/action-bus.ts';
 import { createGameStateMachine } from '../src/core/state.ts';
+import { createScannedFloorSettler, raiseToScannedFloor } from '../src/mr/floor-probe.ts';
 import {
   buildRoomSurfaceFromLocalPolygon,
   createRoomSurfaceModel,
@@ -36,6 +37,7 @@ import {
   VIRTUAL_RIFT_MIN_DIST_M,
   validateCalibration,
 } from '../src/xr/calibration.ts';
+import { gridPatch } from './room-mesh-fixtures.ts';
 
 function makeRectSurface(params: {
   id: string;
@@ -245,6 +247,90 @@ describe('Core Bastion auto-suggestion (table -> floor -> virtual pedestal withi
       CORE_SUGGEST_IDEAL_DIST_M,
       5,
     );
+  });
+});
+
+describe('Core standing on the scanned floor', () => {
+  // Heights recorded on Quest 3: the detected floor plane lay 4.3 cm under the scanned floor.
+  const lowFloor = makeRectSurface({
+    id: 'floor-main',
+    semanticLabel: 'floor',
+    orientation: 'horizontal',
+    center: new THREE.Vector3(0, -0.097, -1),
+    normal: new THREE.Vector3(0, 1, 0),
+    right: new THREE.Vector3(1, 0, 0),
+    width: 6.0,
+    depth: 6.0,
+  });
+  const settingsStore = createSettingsStore({
+    adapter: createMemoryStorageAdapter(),
+    storage: null,
+    search: '',
+  });
+
+  it('raises a suggested or moved Core to the scanned floor under it', () => {
+    const roomModel = createRoomSurfaceModel({
+      initialMode: 'virtual-fallback',
+      virtualSurfacesProvider: () => [lowFloor],
+    });
+    const controller = createCalibrationController({
+      roomModel,
+      settingsStore,
+      initialHeadsetPose: { position: { x: 0, y: 1.65, z: 1.45 }, yaw: 0 },
+      settleOnFloor: (position) => raiseToScannedFloor(position, -0.054),
+    });
+
+    expect(controller.coreAnchor.surfaceKind).toBe('floor');
+    expect(controller.coreAnchor.position.y).toBeCloseTo(-0.054, 5);
+
+    const moved = controller.moveCoreToPoint({ x: 0.4, y: -0.097, z: 0.6 });
+    expect(moved.surfaceKind).toBe('floor');
+    expect(moved.position.y).toBeCloseTo(-0.054, 5);
+
+    controller.beginCalibration({ position: { x: 0, y: 1.65, z: 1.45 }, yaw: 0 });
+    expect(controller.coreAnchor.position.y).toBeCloseTo(-0.054, 5);
+  });
+
+  it('stands a suggested Core on the tracker floor that lies above the detected floor plane', () => {
+    const patch = gridPatch(8, 8, 8, 8, 0);
+    const scan: RoomSurface = {
+      ...lowFloor,
+      id: 'floor-mesh',
+      source: 'mesh',
+      meshWorldMatrix: new THREE.Matrix4().makeTranslation(-4, -0.054, -5),
+      meshVertices: patch.vertices,
+      meshIndices: patch.indices,
+      bounds: new THREE.Box3(new THREE.Vector3(-4, -0.054, -5), new THREE.Vector3(4, 0, 3)),
+    };
+    const roomModel = createRoomSurfaceModel({
+      initialMode: 'virtual-fallback',
+      virtualSurfacesProvider: () => [lowFloor, scan],
+    });
+    const controller = createCalibrationController({
+      roomModel,
+      settingsStore,
+      initialHeadsetPose: { position: { x: 0, y: 1.65, z: 1.45 }, yaw: 0 },
+      settleOnFloor: createScannedFloorSettler(roomModel, 0.22),
+    });
+
+    expect(controller.coreAnchor.surfaceKind).toBe('floor');
+    expect(controller.coreAnchor.position.y).toBeCloseTo(-0.054, 5);
+  });
+
+  it('leaves a Core on a virtual pedestal where the fallback puts it', () => {
+    const roomModel = createRoomSurfaceModel({
+      initialMode: 'virtual-fallback',
+      virtualSurfacesProvider: () => [],
+    });
+    const controller = createCalibrationController({
+      roomModel,
+      settingsStore,
+      initialHeadsetPose: { position: { x: 0, y: 1.2, z: 1.45 }, yaw: 0 },
+      settleOnFloor: (position) => ({ x: position.x, y: position.y + 1, z: position.z }),
+    });
+
+    expect(controller.coreAnchor.surfaceKind).toBe('virtual-pedestal');
+    expect(controller.coreAnchor.position.y).toBeCloseTo(VIRTUAL_PEDESTAL_Y_SEATED, 5);
   });
 });
 

@@ -16,6 +16,7 @@ import {
   type Vec3,
 } from '../src/content/turrets.ts';
 import { createActionBus, type GameAction } from '../src/core/action-bus.ts';
+import { createScannedFloorSettler, raiseToScannedFloor } from '../src/mr/floor-probe.ts';
 import {
   buildRoomSurfaceFromLocalPolygon,
   createRoomSurfaceModel,
@@ -40,6 +41,7 @@ import {
   GHOST_COLOR_INVALID,
   GHOST_COLOR_SURFACE_VALID,
 } from '../src/xr/placement.ts';
+import { gridPatch } from './room-mesh-fixtures.ts';
 
 function makeRectSurface(params: {
   id: string;
@@ -205,6 +207,96 @@ describe('Surface-normal mount alignment (floor, table, walls, and tilted planes
       ).toBeCloseTo(1);
       expect(placed.surfaceAnchor?.tracked).toBe(true);
     }
+    placement.dispose();
+  });
+
+  it('raises a floor mount to the scanned floor under it at preview and at commit, and leaves a wall mount alone', () => {
+    const floor = makeRectSurface({
+      id: 'floor',
+      semanticLabel: 'floor',
+      center: new THREE.Vector3(0, -0.097, -1.2),
+      normal: new THREE.Vector3(0, 1, 0),
+      width: 5,
+      depth: 5,
+    });
+    const wall = makeRectSurface({
+      id: 'wall',
+      semanticLabel: 'wall',
+      center: new THREE.Vector3(0, 1.4, -2),
+      normal: new THREE.Vector3(0, 0, 1),
+      width: 4,
+      depth: 2.8,
+    });
+    const roomModel = createRoomSurfaceModel({
+      initialMode: 'virtual-fallback',
+      virtualSurfacesProvider: () => [floor, wall],
+    });
+    const offered: Vec3[] = [];
+    const placement = createTurretPlacementController({
+      roomModel,
+      initialCredits: 1000,
+      settleOnFloor: (position) => {
+        offered.push({ ...position });
+        return raiseToScannedFloor(position, -0.055);
+      },
+    });
+    const origin = { x: 0, y: 1.4, z: 0 };
+
+    placement.beginBuild('autocannon');
+    const preview = placement.updateFromRay(origin, { x: 0, y: -1, z: 0 });
+    expect(preview.valid).toBe(true);
+    expect(preview.surfaceId).toBe('floor');
+    expect(preview.pose.position.y).toBeCloseTo(-0.055, 5);
+    const placed = placement.confirmPlacement('xr');
+    if (!placed) throw new Error('Expected a committed surface mount');
+    expect(placed.position.y).toBeCloseTo(-0.055, 5);
+
+    placement.beginBuild('autocannon');
+    const wallPreview = placement.updateFromRay(origin, { x: 0, y: 0, z: -1 });
+    expect(wallPreview.valid).toBe(true);
+    expect(wallPreview.surfaceId).toBe('wall');
+    expect(wallPreview.pose.position.y).toBeCloseTo(1.4, 5);
+    expect(offered.length).toBeGreaterThan(0);
+    expect(offered.every((position) => position.y < 0)).toBe(true);
+    placement.dispose();
+  });
+
+  it('stands a turret on the tracker floor that lies above the detected floor plane', () => {
+    const floor = makeRectSurface({
+      id: 'floor',
+      semanticLabel: 'floor',
+      center: new THREE.Vector3(0, -0.097, -1.2),
+      normal: new THREE.Vector3(0, 1, 0),
+      width: 5,
+      depth: 5,
+    });
+    const patch = gridPatch(8, 8, 4, 4, 0);
+    const scan: RoomSurface = {
+      ...floor,
+      id: 'floor-mesh',
+      source: 'mesh',
+      meshWorldMatrix: new THREE.Matrix4().makeTranslation(-2, -0.055, -3.2),
+      meshVertices: patch.vertices,
+      meshIndices: patch.indices,
+      bounds: new THREE.Box3(new THREE.Vector3(-2, -0.055, -3.2), new THREE.Vector3(2, 0, 0.8)),
+    };
+    const roomModel = createRoomSurfaceModel({
+      initialMode: 'virtual-fallback',
+      virtualSurfacesProvider: () => [floor, scan],
+    });
+    const placement = createTurretPlacementController({
+      roomModel,
+      initialCredits: 1000,
+      settleOnFloor: createScannedFloorSettler(roomModel, 0.05),
+    });
+
+    placement.beginBuild('autocannon');
+    const preview = placement.updateFromRay({ x: 0, y: 1.4, z: 0 }, { x: 0, y: -1, z: 0 });
+    expect(preview.valid).toBe(true);
+    expect(preview.pose.position.y).toBeCloseTo(-0.055, 5);
+    const placed = placement.confirmPlacement('xr');
+    if (!placed) throw new Error('Expected a committed surface mount');
+    expect(placed.position.y).toBeCloseTo(-0.055, 5);
     placement.dispose();
   });
 

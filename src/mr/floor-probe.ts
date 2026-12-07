@@ -1,9 +1,12 @@
+import type { Vec3 } from '../core/action-bus.ts';
 import { createRoomMeshRaycast } from './mesh-raycast.ts';
 import type { RoomSurfaceModel } from './room-scan.ts';
 
 /** How far above a model's base a scanned surface still counts as the floor it stands on. */
 export const FLOOR_PROBE_REACH_M = 0.3;
 const PROBE_BELOW_M = 0.1;
+/** Most a model is raised to meet the scanned floor; anything higher is furniture, not its floor. */
+export const MAX_FLOOR_LIFT_M = 0.12;
 
 const SAMPLE_OFFSETS: readonly (readonly [number, number])[] = [
   [0, 0],
@@ -45,4 +48,25 @@ export function createScannedFloorProbe(roomModel: RoomSurfaceModel) {
     }
     return highest === null ? null : Math.round(highest * 1000) / 1000;
   };
+}
+
+/**
+ * A model's base raised onto a scanned floor that lies above it, by at most `MAX_FLOOR_LIFT_M`.
+ * The tracker mesh can sit a few centimetres over the detected plane, and the room-mesh occluder
+ * then hides the base of anything left on the plane. `null` leaves the position as placed.
+ */
+export function raiseToScannedFloor(position: Readonly<Vec3>, meshY: number | null): Vec3 {
+  return meshY !== null && meshY > position.y && meshY - position.y <= MAX_FLOOR_LIFT_M
+    ? { x: position.x, y: meshY, z: position.z }
+    : { x: position.x, y: position.y, z: position.z };
+}
+
+/** `raiseToScannedFloor` bound to the room, for a model with the given footprint half-width. */
+export function createScannedFloorSettler(roomModel: RoomSurfaceModel, footprintRadius: number) {
+  const probe = createScannedFloorProbe(roomModel);
+  return (position: Readonly<Vec3>): Vec3 =>
+    raiseToScannedFloor(
+      position,
+      probe({ x: position.x, y: position.y, z: position.z, radius: footprintRadius }),
+    );
 }

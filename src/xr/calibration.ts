@@ -162,6 +162,8 @@ export interface CalibrationControllerOptions {
     origin: Readonly<Vec3>,
     direction: Readonly<Vec3>,
   ) => { surface: RoomSurface; point: Vec3 } | null;
+  /** Raises a Core placed on the floor or a table onto the scanned floor under it. */
+  readonly settleOnFloor?: (position: Readonly<Vec3>) => Vec3;
 }
 
 export interface CalibrationController {
@@ -1611,7 +1613,16 @@ export function createCalibrationController(
   let isSyncingSettings = false;
   let surfaceAnchor: SurfaceAnchor | null = null;
 
-  let coreAnchor: CoreAnchor = suggestCoreAnchor(headsetPose, roomModel.surfaces);
+  // The Core's position on its surface, before any raise onto the scanned floor.
+  let coreSurfacePosition: Vec3 | null = null;
+  const settleCore = (next: CoreAnchor): CoreAnchor => {
+    coreSurfacePosition = next.position;
+    return options.settleOnFloor && (next.surfaceKind === 'floor' || next.surfaceKind === 'table')
+      ? { ...next, position: options.settleOnFloor(next.position) }
+      : next;
+  };
+
+  let coreAnchor: CoreAnchor = settleCore(suggestCoreAnchor(headsetPose, roomModel.surfaces));
   let portalAnchors: readonly PortalAnchor[] = selectPortalAnchors({
     surfaces: roomModel.surfaces,
     coreAnchor,
@@ -1644,10 +1655,11 @@ export function createCalibrationController(
     if (!surface) return;
 
     const invSurface = surface.worldMatrix.clone().invert();
+    const anchorPosition = coreSurfacePosition ?? coreAnchor.position;
     const localPos = new THREE.Vector3(
-      coreAnchor.position.x,
-      coreAnchor.position.y,
-      coreAnchor.position.z,
+      anchorPosition.x,
+      anchorPosition.y,
+      anchorPosition.z,
     ).applyMatrix4(invSurface);
 
     surfaceAnchor = roomModel.attachAnchor(
@@ -1661,11 +1673,12 @@ export function createCalibrationController(
             y: updated.worldPosition.y,
             z: updated.worldPosition.z,
           };
-          if (distance3D(nextPos, coreAnchor.position) > 1e-4) {
-            coreAnchor = {
+          const current = coreSurfacePosition ?? coreAnchor.position;
+          if (distance3D(nextPos, current) > 1e-4) {
+            coreAnchor = settleCore({
               ...coreAnchor,
               position: nextPos,
-            };
+            });
             portalAnchors = selectPortalAnchors({
               surfaces: roomModel.surfaces,
               coreAnchor,
@@ -1735,7 +1748,7 @@ export function createCalibrationController(
     roomModel.subscribe(() => {
       if (!active || locked) return;
       if (!manuallyRelocated) {
-        coreAnchor = suggestCoreAnchor(headsetPose, roomModel.surfaces);
+        coreAnchor = settleCore(suggestCoreAnchor(headsetPose, roomModel.surfaces));
         syncSurfaceAnchor();
       }
       recomputePortals();
@@ -1856,7 +1869,7 @@ export function createCalibrationController(
       locked = false;
       manuallyRelocated = false;
       gripDragging = false;
-      coreAnchor = suggestCoreAnchor(headsetPose, roomModel.surfaces);
+      coreAnchor = settleCore(suggestCoreAnchor(headsetPose, roomModel.surfaces));
       syncSurfaceAnchor();
       recomputePortals();
       return updatePreviewAndNotify();
@@ -1869,7 +1882,7 @@ export function createCalibrationController(
         };
       }
       manuallyRelocated = false;
-      coreAnchor = suggestCoreAnchor(headsetPose, roomModel.surfaces);
+      coreAnchor = settleCore(suggestCoreAnchor(headsetPose, roomModel.surfaces));
       syncSurfaceAnchor();
       recomputePortals();
       updatePreviewAndNotify();
@@ -1878,7 +1891,9 @@ export function createCalibrationController(
     moveCoreToPoint(position, moveOptions) {
       if (locked) return coreAnchor;
       manuallyRelocated = true;
-      coreAnchor = clampCoreToSurfaces(position, roomModel.surfaces, headsetPose, moveOptions);
+      coreAnchor = settleCore(
+        clampCoreToSurfaces(position, roomModel.surfaces, headsetPose, moveOptions),
+      );
       syncSurfaceAnchor();
       recomputePortals();
       updatePreviewAndNotify();
@@ -1896,7 +1911,7 @@ export function createCalibrationController(
       );
       if (next === coreAnchor) return coreAnchor;
       manuallyRelocated = true;
-      coreAnchor = next;
+      coreAnchor = settleCore(next);
       syncSurfaceAnchor();
       recomputePortals();
       updatePreviewAndNotify();
