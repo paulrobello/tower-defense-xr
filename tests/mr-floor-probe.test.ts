@@ -102,4 +102,14 @@ describe('createScannedFloorSettler', () => {
 
     expect(settle({ x: 0, y: -0.092, z: -1 })).toEqual({ x: 0, y: -0.092, z: -1 });
   });
+
+  it('stands on the floor beside a taller object that reaches into the footprint', () => {
+    const shoe = meshSurface(
+      gridPatch(4, 4, 0.03, 0.03, 0),
+      new Matrix4().makeTranslation(0.05, 0.06, 0),
+    );
+    const settle = createScannedFloorSettler(room([floorAt(-0.054), shoe]), 0.05);
+
+    expect(settle({ x: 0, y: -0.097, z: 0 })).toEqual({ x: 0, y: -0.054, z: 0 });
+  });
 });

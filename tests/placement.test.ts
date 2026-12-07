@@ -300,6 +300,47 @@ describe('Surface-normal mount alignment (floor, table, walls, and tilted planes
     placement.dispose();
   });
 
+  it('raises the hologram onto the scanned floor when the floor scan reports a downward normal', () => {
+    // Quest 3 reports its floor planes with a downward normal; the mount rules flip it.
+    const floor = makeRectSurface({
+      id: 'floor',
+      semanticLabel: 'floor',
+      center: new THREE.Vector3(0, -0.097, -1.2),
+      normal: new THREE.Vector3(0, -1, 0),
+      width: 5,
+      depth: 5,
+    });
+    const patch = gridPatch(8, 8, 4, 4, 0);
+    const scan: RoomSurface = {
+      ...floor,
+      id: 'floor-mesh',
+      source: 'mesh',
+      meshWorldMatrix: new THREE.Matrix4().makeTranslation(-2, -0.055, -3.2),
+      meshVertices: patch.vertices,
+      meshIndices: patch.indices,
+      bounds: new THREE.Box3(new THREE.Vector3(-2, -0.055, -3.2), new THREE.Vector3(2, 0, 0.8)),
+    };
+    const roomModel = createRoomSurfaceModel({
+      initialMode: 'virtual-fallback',
+      virtualSurfacesProvider: () => [floor, scan],
+    });
+    const placement = createTurretPlacementController({
+      roomModel,
+      initialCredits: 1000,
+      settleOnFloor: createScannedFloorSettler(roomModel, 0.05),
+    });
+
+    placement.beginBuild('autocannon');
+    const preview = placement.updateFromRay({ x: 0, y: 1.4, z: 0 }, { x: 0, y: -1, z: 0 });
+    expect(preview.valid).toBe(true);
+    expect(preview.pose.normal.y).toBeCloseTo(1, 5);
+    expect(preview.pose.position.y).toBeCloseTo(-0.055, 5);
+    const placed = placement.confirmPlacement('xr');
+    if (!placed) throw new Error('Expected a committed surface mount');
+    expect(placed.position.y).toBeCloseTo(-0.055, 5);
+    placement.dispose();
+  });
+
   it('aligns surface-clamp local +Y axis exactly to floor, table, and wall outward normals', () => {
     const cases: Array<{ label: string; normal: Vec3; position: Vec3 }> = [
       { label: 'floor (+Y)', normal: { x: 0, y: 1, z: 0 }, position: { x: 0.4, y: 0, z: -1.1 } },

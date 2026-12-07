@@ -875,7 +875,8 @@ try {
     );
 
     // A tracker mesh 4 cm above the floor plane must carry the placement hologram, as the scanned
-    // floor does on a headset where the detected plane lies under it.
+    // floor does on a headset where the detected plane lies under it. The plane reports a downward
+    // normal there (Quest 3 does), while the emulator's points up.
     const trackerFloor = await page.evaluate(async (lift) => {
       const app = window.__riftBastionApp;
       const emu = window.__xrEmu;
@@ -885,6 +886,9 @@ try {
         roomModel.surfaces.find((surface) => surface.id === 'virtual-floor') ??
         roomModel.surfaces.find((surface) => surface.kind === 'floor');
       if (!floor) return { error: 'no floor plane' };
+      // The pick path reads the model's own surface object, so the normal is changed in place.
+      const normalBefore = floor.normal.clone();
+      floor.normal.set(0, -1, 0);
       const half = 3;
       const bounds = floor.bounds.clone();
       bounds.min.set(-half, lift, -half - 1.5);
@@ -893,7 +897,11 @@ try {
         ...floor,
         id: 'tracker-floor',
         source: 'mesh',
-        kind: 'floor',
+        // As on the headset: a tracker mesh carries no polygon and is not an attachable surface, so
+        // the aim ray reaches the detected plane and only the scanned-floor probe sees the mesh.
+        kind: 'other',
+        localPolygon: [],
+        polygon: [],
         lastChangedTime: 7,
         meshVertices: new Float32Array([
           -half,
@@ -947,9 +955,15 @@ try {
           poseY: validation?.pose.position.y ?? null,
           valid: validation?.valid === true,
           mountProfile: validation?.mountProfile ?? null,
+          hitSurfaceId: validation?.surfaceId ?? null,
+          mountNormalY: validation?.pose.normal.y ?? null,
+          // The normal the detected plane reports to the aim, before the mount rules flip it.
+          planeNormalY: floor.normal.y,
+          floorId: floor.id,
         };
         return result;
       } finally {
+        floor.normal.copy(normalBefore);
         for (const [name, original] of [
           ['surfaces', surfaces],
           ['revision', revision],
@@ -965,6 +979,11 @@ try {
       trackerFloor.error === undefined &&
         trackerFloor.valid === true &&
         trackerFloor.mountProfile === 'surface-clamp' &&
+        // The aim rested on the detected plane while it reported a downward normal, and the
+        // mount still faces up.
+        trackerFloor.hitSurfaceId === trackerFloor.floorId &&
+        trackerFloor.planeNormalY === -1 &&
+        trackerFloor.mountNormalY === 1 &&
         Math.abs(trackerFloor.hologramY - TRACKER_FLOOR_LIFT_M) < 0.002 &&
         Math.abs(trackerFloor.poseY - TRACKER_FLOOR_LIFT_M) < 0.002,
       trackerFloor,

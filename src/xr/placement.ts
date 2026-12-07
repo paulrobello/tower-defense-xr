@@ -995,15 +995,28 @@ export function createTurretPlacementController(
   const deadzone = options.thumbstickDeadzone ?? DEFAULT_HOVER_THUMBSTICK_DEADZONE;
   const hoverSpeedMps = options.hoverDepthSpeedMps ?? DEFAULT_HOVER_DEPTH_SPEED_MPS;
   const preferredHandedness = options.preferredHandedness ?? 'right';
-  /** A surface clamp on an upward-facing surface, raised onto the scanned floor under it. */
+  /**
+   * A surface clamp on an upward-facing mount, raised onto the scanned floor under it. A floor or
+   * table scan can report a downward normal (Quest 3 does); the mount rules flip it, so those two
+   * settle by kind and every other surface by its normal.
+   */
   const settleOnFloor = (
     mountProfile: TurretMountProfileId,
     position: Readonly<Vec3>,
     normal: Readonly<Vec3> | undefined,
-  ): Vec3 =>
-    options.settleOnFloor && mountProfile === 'surface-clamp' && normal && normal.y > 0.7
+    surfaceKind: string | null | undefined,
+  ): Vec3 => {
+    if (!options.settleOnFloor || mountProfile !== 'surface-clamp') {
+      return { x: position.x, y: position.y, z: position.z };
+    }
+    const upward =
+      surfaceKind === 'floor' ||
+      surfaceKind === 'table' ||
+      (normal !== undefined && normal.y > 0.7);
+    return upward
       ? options.settleOnFloor(position)
       : { x: position.x, y: position.y, z: position.z };
+  };
 
   const ghost = options.ghost ?? createTurretGhostPreview({ assets: options.assets ?? null });
   const ownsGhost = options.ghost === undefined;
@@ -1762,7 +1775,12 @@ export function createTurretPlacementController(
         candidate = {
           kind: selectedKind,
           mountProfile: 'surface-clamp',
-          position: settleOnFloor('surface-clamp', anyHit.point, anyHit.normal),
+          position: settleOnFloor(
+            'surface-clamp',
+            anyHit.point,
+            anyHit.normal,
+            anyHit.surface.kind,
+          ),
           normal: anyHit.normal,
           surface: anyHit.surface,
           surfaceId: anyHit.surface.id,
@@ -2013,7 +2031,12 @@ export function createTurretPlacementController(
         {
           kind,
           mountProfile: profile,
-          position: settleOnFloor(profile, input.position, input.normal ?? surface?.normal),
+          position: settleOnFloor(
+            profile,
+            input.position,
+            input.normal ?? surface?.normal,
+            surfaceKind,
+          ),
           normal: input.normal ?? surface?.normal,
           surface,
           surfaceId,
@@ -2124,7 +2147,12 @@ export function createTurretPlacementController(
         {
           kind: existing.kind,
           mountProfile: profile,
-          position: settleOnFloor(profile, input.position, input.normal ?? surface?.normal),
+          position: settleOnFloor(
+            profile,
+            input.position,
+            input.normal ?? surface?.normal,
+            surfaceKind,
+          ),
           normal: input.normal ?? surface?.normal,
           surface,
           surfaceId,

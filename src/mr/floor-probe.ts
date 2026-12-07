@@ -26,21 +26,23 @@ export interface FloorProbeTarget {
 }
 
 /**
- * Highest scanned surface under a model's footprint, between 0.1 m below and 0.3 m above the
- * height it is placed at, or `null` when no tracker mesh lies there. This is the surface the
- * room-mesh occluder draws over anything standing lower.
+ * Highest scanned surface under a model's footprint, between 0.1 m below and `maxLiftM` above
+ * the height it is placed at, or `null` when no tracker mesh lies there. This is the surface the
+ * room-mesh occluder draws over anything standing lower. With a smaller `maxLiftM` the probe looks
+ * no higher than a model could be raised, so a taller object reaching into the footprint does not
+ * hide the floor beneath it.
  */
 export function createScannedFloorProbe(roomModel: RoomSurfaceModel) {
   const raycast = createRoomMeshRaycast(roomModel);
   const down = { x: 0, y: -1, z: 0 };
-  return (target: FloorProbeTarget): number | null => {
-    const originY = target.y + FLOOR_PROBE_REACH_M;
+  return (target: FloorProbeTarget, maxLiftM: number = FLOOR_PROBE_REACH_M): number | null => {
+    const originY = target.y + maxLiftM;
     let highest: number | null = null;
     for (const [dx, dz] of SAMPLE_OFFSETS) {
       const distance = raycast(
         { x: target.x + dx * target.radius, y: originY, z: target.z + dz * target.radius },
         down,
-        FLOOR_PROBE_REACH_M + PROBE_BELOW_M,
+        maxLiftM + PROBE_BELOW_M,
       );
       if (distance === null) continue;
       const y = originY - distance;
@@ -67,6 +69,9 @@ export function createScannedFloorSettler(roomModel: RoomSurfaceModel, footprint
   return (position: Readonly<Vec3>): Vec3 =>
     raiseToScannedFloor(
       position,
-      probe({ x: position.x, y: position.y, z: position.z, radius: footprintRadius }),
+      probe(
+        { x: position.x, y: position.y, z: position.z, radius: footprintRadius },
+        MAX_FLOOR_LIFT_M,
+      ),
     );
 }
