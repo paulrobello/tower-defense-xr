@@ -17,9 +17,13 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { chromium } from 'playwright';
 import { assertRealGpu, getGpuLaunchOptions, probeGpu } from '../../e2e/gpu-args.ts';
+import { readPng } from './png-pixels.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '../..');
+
+/** Height of the tracker floor the walk injects above the detected floor plane. */
+const TRACKER_FLOOR_LIFT_M = 0.04;
 
 const { values: opts } = parseArgs({
   options: {
@@ -868,6 +872,205 @@ try {
         Array.isArray(floorStandings.turrets) &&
         floorStandings.turrets.some((standing) => standing.surface === 'floor'),
       floorStandings,
+    );
+
+    // A tracker mesh 4 cm above the floor plane must carry the placement hologram, as the scanned
+    // floor does on a headset where the detected plane lies under it.
+    const trackerFloor = await page.evaluate(async (lift) => {
+      const app = window.__riftBastionApp;
+      const emu = window.__xrEmu;
+      const helpers = window.__p1Helpers;
+      const roomModel = app.roomModel;
+      const floor =
+        roomModel.surfaces.find((surface) => surface.id === 'virtual-floor') ??
+        roomModel.surfaces.find((surface) => surface.kind === 'floor');
+      if (!floor) return { error: 'no floor plane' };
+      const half = 3;
+      const bounds = floor.bounds.clone();
+      bounds.min.set(-half, lift, -half - 1.5);
+      bounds.max.set(half, lift, half - 1.5);
+      const tracker = {
+        ...floor,
+        id: 'tracker-floor',
+        source: 'mesh',
+        kind: 'floor',
+        lastChangedTime: 7,
+        meshVertices: new Float32Array([
+          -half,
+          0,
+          -half,
+          half,
+          0,
+          -half,
+          half,
+          0,
+          half,
+          -half,
+          0,
+          half,
+        ]),
+        meshIndices: new Uint32Array([0, 2, 1, 0, 3, 2]),
+        meshWorldMatrix: floor.worldMatrix
+          .clone()
+          .set(1, 0, 0, 0, 0, 1, 0, lift, 0, 0, 1, -1.5, 0, 0, 0, 1),
+        bounds,
+      };
+      const descriptor = (name) =>
+        Object.getOwnPropertyDescriptor(roomModel, name) ??
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(roomModel), name);
+      const surfaces = descriptor('surfaces');
+      const revision = descriptor('revision');
+      Object.defineProperty(roomModel, 'surfaces', {
+        configurable: true,
+        get: () => [...(surfaces.get ? surfaces.get.call(roomModel) : surfaces.value), tracker],
+      });
+      Object.defineProperty(roomModel, 'revision', {
+        configurable: true,
+        get: () => (revision.get ? revision.get.call(roomModel) : revision.value) + 1000,
+      });
+      try {
+        // Keep the build the next step continues with selected and placement active.
+        app.debugGrantCredits(2000);
+        app.placement.beginBuild(app.placement.selectedKind);
+        const head = emu.device.position;
+        const origin = { x: head.x + 0.2, y: head.y - 0.23, z: head.z };
+        helpers.aimController('right', origin, {
+          x: head.x - 0.8,
+          y: 0,
+          z: head.z - 1.0,
+        });
+        await emu.frames(6);
+        const ghost = app.placement.ghost.group;
+        const validation = app.placement.lastValidation;
+        const result = {
+          hologramY: ghost.getWorldPosition(ghost.position.clone()).y,
+          poseY: validation?.pose.position.y ?? null,
+          valid: validation?.valid === true,
+          mountProfile: validation?.mountProfile ?? null,
+        };
+        return result;
+      } finally {
+        for (const [name, original] of [
+          ['surfaces', surfaces],
+          ['revision', revision],
+        ]) {
+          delete roomModel[name];
+          Object.defineProperty(roomModel, name, original);
+        }
+      }
+    }, TRACKER_FLOOR_LIFT_M);
+    await page.evaluate(() => window.__xrEmu.frames(3));
+    record(
+      'xr-floor-mount-stands-on-tracker-mesh',
+      trackerFloor.error === undefined &&
+        trackerFloor.valid === true &&
+        trackerFloor.mountProfile === 'surface-clamp' &&
+        Math.abs(trackerFloor.hologramY - TRACKER_FLOOR_LIFT_M) < 0.002 &&
+        Math.abs(trackerFloor.poseY - TRACKER_FLOOR_LIFT_M) < 0.002,
+      trackerFloor,
+    );
+
+    // A damaged turret's health bar must read from either side: its track must not paint over the
+    // fill when the viewer stands at the empty end of the bar.
+    const healthBarReadings = [];
+    const healthBarSetup = await page.evaluate(() => {
+      const app = window.__riftBastionApp;
+      const turret = app.sim
+        .getState()
+        .turrets.find(
+          (candidate) => candidate.mountProfile === 'surface-clamp' && candidate.normal.y > 0.7,
+        );
+      if (!turret) return { error: 'no turret on an upward-facing surface' };
+      const emu = window.__xrEmu;
+      const blockout = app.blockouts.turrets.get(turret.id);
+      const barGroup = blockout.group.getObjectByName('turret-health');
+      const scratch = barGroup.position.clone();
+      const barCentre = barGroup.localToWorld(scratch.clone().set(0, 0, 0.004));
+      const away = barCentre
+        .clone()
+        .sub(barGroup.localToWorld(scratch.clone().set(0, 0, -0.996)))
+        .normalize();
+      const along = barGroup
+        .localToWorld(scratch.clone().set(1, 0, 0.004))
+        .sub(barCentre)
+        .normalize();
+      const fillCentre = barGroup.localToWorld(scratch.clone().set(-0.104, 0, 0.004));
+      const { renderer } = emu.ctx();
+      turret.hp = turret.maxHp * 0.2;
+      window.__healthBarProbe = {
+        async view(degrees) {
+          const radians = (degrees * Math.PI) / 180;
+          const eye = barCentre
+            .clone()
+            .addScaledVector(away, 0.55 * Math.cos(radians))
+            .addScaledVector(along, 0.55 * Math.sin(radians));
+          const forward = barCentre.clone().sub(eye).normalize();
+          window.__p1Helpers.setHeadPose(
+            eye.x,
+            eye.y,
+            eye.z,
+            Math.asin(forward.y),
+            Math.atan2(-forward.x, -forward.z),
+          );
+          await emu.frames(4);
+          const size = renderer.getSize(eye.clone());
+          const camera = renderer.xr.getCamera().cameras[0];
+          const ndc = fillCentre.clone().project(camera);
+          return {
+            fill: [
+              Math.round(((ndc.x + 1) / 2) * (size.x / 2)),
+              Math.round(((1 - ndc.y) / 2) * size.y),
+            ],
+          };
+        },
+      };
+      return {
+        turretId: turret.id,
+        head: { x: emu.device.position.x, y: emu.device.position.y, z: emu.device.position.z },
+        quaternion: {
+          x: emu.device.quaternion.x,
+          y: emu.device.quaternion.y,
+          z: emu.device.quaternion.z,
+          w: emu.device.quaternion.w,
+        },
+      };
+    });
+    if (healthBarSetup.error) {
+      record('xr-turret-health-bar-reads-from-both-sides', false, healthBarSetup);
+    } else {
+      await page.evaluate(() => window.__xrEmu.frames(4));
+      for (const degrees of [-60, 0, 60]) {
+        const { fill } = await page.evaluate(
+          (value) => window.__healthBarProbe.view(value),
+          degrees,
+        );
+        const shot = readPng(
+          await page.screenshot({
+            clip: { x: fill[0] - 3, y: fill[1] - 2, width: 7, height: 5 },
+          }),
+        );
+        healthBarReadings.push({ degrees, fill: shot.rgb(3, 2) });
+      }
+      await page.evaluate((saved) => {
+        const emu = window.__xrEmu;
+        const turret = window.__riftBastionApp.sim.getTurret(saved.turretId);
+        if (turret) turret.hp = turret.maxHp;
+        emu.device.position.set(saved.head.x, saved.head.y, saved.head.z);
+        emu.device.quaternion.set(
+          saved.quaternion.x,
+          saved.quaternion.y,
+          saved.quaternion.z,
+          saved.quaternion.w,
+        );
+        delete window.__healthBarProbe;
+      }, healthBarSetup);
+      await page.evaluate(() => window.__xrEmu.frames(4));
+    }
+    record(
+      'xr-turret-health-bar-reads-from-both-sides',
+      healthBarReadings.length === 3 &&
+        healthBarReadings.every(({ fill: [red, green] }) => red >= 150 && red > green * 2),
+      { healthBarReadings },
     );
 
     // 3. Push thumbstick to detach into hover-pod mode (0.8–5.0 m) & place mid-air hover-pod turret

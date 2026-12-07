@@ -1478,6 +1478,10 @@ export function createBlockoutRenderer(
     );
     upgradeBarFill.name = 'turret-upgrade-progress-fill';
     upgradeBarFill.position.z = 0.002;
+    // Same layer as the enemy bars: a fill that grows from one end of its track sits farther than
+    // the track when seen from the other end, and distance sorting alone lets the track cover it.
+    upgradeBarBg.renderOrder = 10;
+    upgradeBarFill.renderOrder = 11;
     upgradeBarGroup.add(upgradeBarBg, upgradeBarFill);
     upgradeBarGroup.visible = false;
     group.add(upgradeBarGroup);
@@ -1516,6 +1520,8 @@ export function createBlockoutRenderer(
     );
     healthBarFill.name = 'turret-health-fill';
     healthBarFill.position.z = 0.002;
+    healthBarBg.renderOrder = 10;
+    healthBarFill.renderOrder = 11;
     healthBarGroup.add(healthBarBg, healthBarFill);
     healthBarGroup.visible = false;
     group.add(healthBarGroup);
