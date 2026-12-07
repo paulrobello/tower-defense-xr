@@ -474,7 +474,7 @@ export function mountApp(container: HTMLElement): AppRuntime {
         return;
       }
       await tacticalAtlas.get();
-      await assets.precompile(shell.renderer, shell.scene, shell.camera);
+      await assets.precompile(shell.renderer, shell.scene, shell.camera, { occlusion });
     })
     .catch(() => shell.overlay.setLoadStatus?.('Game assets failed to load. Reload to try again.'));
 

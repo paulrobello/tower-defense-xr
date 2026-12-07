@@ -149,6 +149,13 @@ export function createCombatVfxPool(
     return mat;
   };
 
+  // `setColorAt` creates the instance colour buffer on first use, and a mesh that has one needs a
+  // different shader program. Allocating it here lets the load veil compile the program combat uses.
+  const whiteInstanceColors = (mesh: THREE.InstancedMesh): void => {
+    mesh.setColorAt(0, _color.setHex(0xffffff));
+    mesh.instanceColor?.setUsage(THREE.DynamicDrawUsage);
+  };
+
   // 1. Sparks / debris / casings / ice shards
   const sparkGeo = new THREE.BoxGeometry(1, 1, 1);
   const sparkMat = trackMat(
@@ -164,6 +171,7 @@ export function createCombatVfxPool(
   sparkMesh.name = 'vfx-instanced-sparks';
   sparkMesh.count = 0;
   sparkMesh.frustumCulled = false;
+  whiteInstanceColors(sparkMesh);
 
   // 2. Muzzle / impact starburst flashes
   const flashGeo = new THREE.OctahedronGeometry(1, 0);
@@ -180,6 +188,7 @@ export function createCombatVfxPool(
   flashMesh.name = 'vfx-instanced-flashes';
   flashMesh.count = 0;
   flashMesh.frustumCulled = false;
+  whiteInstanceColors(flashMesh);
 
   // 3. Expanding shockwave & rail ionized rings
   const ringGeo = new THREE.RingGeometry(0.76, 1.0, 24);
@@ -201,6 +210,7 @@ export function createCombatVfxPool(
   ringMesh.name = 'vfx-instanced-rings';
   ringMesh.count = 0;
   ringMesh.frustumCulled = false;
+  whiteInstanceColors(ringMesh);
 
   // 4. Expanding blasts with a bright center, curved rim, and per-instance fade.
   const blastGeo = new THREE.SphereGeometry(1, 16, 12);
@@ -265,8 +275,7 @@ export function createCombatVfxPool(
   const blastMesh = new THREE.InstancedMesh(blastGeo, blastMat, MAX_VFX_BLASTS);
   blastMesh.name = 'vfx-instanced-blast-spheres';
   blastMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-  blastMesh.setColorAt(0, _color.setHex(0xffffff));
-  blastMesh.instanceColor?.setUsage(THREE.DynamicDrawUsage);
+  whiteInstanceColors(blastMesh);
   blastMesh.count = 0;
   blastMesh.frustumCulled = false;
 

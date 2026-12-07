@@ -15,6 +15,7 @@ import { type GLTF, GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import type { EnemyId, TurretKind, TurretTierId } from '../content/index.ts';
+import { applyDepthOcclusion, type OcclusionController } from '../mr/occlusion.ts';
 
 export type SharedPbrMaterialId =
   | 'brushed-titanium'
@@ -77,6 +78,14 @@ export interface AssetLoaderProgress {
   readonly readyForLaunch: boolean;
 }
 
+export interface PrecompileOptions {
+  /**
+   * Depth occlusion in use. Instances then wear a patched copy of each model material, which is a
+   * program of its own, so that copy is compiled here as well.
+   */
+  readonly occlusion?: OcclusionController | null;
+}
+
 export type AssetLoaderListener = (progress: Readonly<AssetLoaderProgress>) => void;
 
 export interface RuntimeAssetLibrary {
@@ -103,6 +112,7 @@ export interface RuntimeAssetLibrary {
     renderer: THREE.WebGLRenderer,
     scene: THREE.Scene,
     camera: THREE.Camera,
+    options?: PrecompileOptions,
   ): Promise<void>;
   subscribe(listener: AssetLoaderListener): () => void;
   dispose(): void;
@@ -225,6 +235,9 @@ export function createRuntimeAssetLibrary(
   let ready = false;
   let precompiled = false;
   let disposed = false;
+  // Materials staged for the precompile. A disposed material takes its compiled program with
+  // it, so these live as long as the library.
+  const precompileVariants: THREE.Material[] = [];
 
   const notify = (): void => {
     const snap: AssetLoaderProgress = {
@@ -468,7 +481,7 @@ export function createRuntimeAssetLibrary(
         isSkinned: tpl.isSkinned,
       };
     },
-    async precompile(renderer, scene, camera) {
+    async precompile(renderer, scene, camera, options: PrecompileOptions = {}) {
       if (disposed || precompiled) return;
       if (typeof renderer.compileAsync !== 'function') {
         precompiled = true;
@@ -478,10 +491,30 @@ export function createRuntimeAssetLibrary(
       const staging = new THREE.Group();
       staging.name = '__shader-precompile-staging';
       staging.position.set(0, -100, 0);
+      const occlusion = options.occlusion ?? null;
+      const patched: Array<{ material: THREE.Material; release: () => void }> = [];
       for (const tpl of templates.values()) {
-        if (tpl.lod === 0) {
-          staging.add(tpl.scene.clone(false));
-        }
+        // A recursive clone shares the template's geometry and materials, so these are the
+        // programs every instance uses. A skinned model needs its own skeleton for the
+        // skinning variant, and a far LOD has materials of its own.
+        const cloneOf = () =>
+          tpl.isSkinned ? SkeletonUtils.clone(tpl.scene) : tpl.scene.clone(true);
+        staging.add(cloneOf());
+        if (!occlusion) continue;
+        // An instance in a session with depth occlusion wears a patched copy of each material,
+        // and that copy is a program of its own.
+        const occluded = cloneOf();
+        occluded.traverse((node) => {
+          if (!(node instanceof THREE.Mesh) || !(node.material instanceof THREE.Material)) return;
+          const variant = node.material.clone();
+          precompileVariants.push(variant);
+          patched.push({
+            material: variant,
+            release: applyDepthOcclusion(variant, occlusion).dispose,
+          });
+          node.material = variant;
+        });
+        staging.add(occluded);
       }
       scene.add(staging);
       try {
@@ -490,6 +523,7 @@ export function createRuntimeAssetLibrary(
         // Ignore mock renderer compileAsync errors
       } finally {
         scene.remove(staging);
+        for (const { release } of patched) release();
         precompiled = true;
         notify();
       }
@@ -517,6 +551,9 @@ export function createRuntimeAssetLibrary(
       templates.clear();
       for (const mat of derivedMaterials.splice(0)) {
         mat.dispose();
+      }
+      for (const material of precompileVariants.splice(0)) {
+        material.dispose();
       }
       for (const tex of derivedTextures.splice(0)) {
         tex.dispose();

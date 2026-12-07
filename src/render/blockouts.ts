@@ -1801,6 +1801,9 @@ export function createBlockoutRenderer(
   hpFillInstancedMesh.name = 'instanced-enemy-hp-fill';
   hpFillInstancedMesh.count = 0;
   hpFillInstancedMesh.frustumCulled = false;
+  // Allocated here, not on the first hit: a mesh with instance colours needs a different shader
+  // program, and the load veil only compiles the variant that already exists.
+  hpFillInstancedMesh.setColorAt(0, _color.setHex(0xffffff));
   hpFillInstancedMesh.renderOrder = 11;
   healthBarsGroup.add(hpBgInstancedMesh, hpFillInstancedMesh);
 
