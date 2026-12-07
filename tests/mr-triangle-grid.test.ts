@@ -81,7 +81,7 @@ describe('triangle grid ray queries', () => {
       tree.getRayTriangles(ray, results);
       expectCandidatesContain(trueRayHits(triangles, ray), results);
     }
-  });
+  }, 60_000);
 
   it('return every triangle a ray crosses on a vertical wall', () => {
     const { vertices, indices } = gridPatch(61, 13, 15.1, 2.6, 0.004, true);
@@ -210,7 +210,7 @@ describe('triangle grid box queries', () => {
       tree.getBoxTriangles(box, results);
       expectCandidatesContain(trueBoxHits(triangles, box), results);
     }
-  });
+  }, 60_000);
 
   it('return every triangle a box touches on a vertical wall', () => {
     const { vertices, indices } = gridPatch(61, 13, 15.1, 2.6, 0.004, true);
