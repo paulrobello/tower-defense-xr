@@ -43,7 +43,7 @@ Hard dependency rule: `src/core/`, `src/content/`, `src/sim/`, `src/nav/` are pu
 - Pre-commit: `make pre-commit`
 - Local GPU Playwright + IWER emulated XR: `make xr-emu` (startup), `make xr-p1` (calibration, placement, portal apertures) and `make xr-p2` (combat), always on local Metal GPU, never SwiftShader by default. They use a Chromium cache keyed by the Playwright version under `~/.cache/playwright-<version>`, which `make pw-browsers` fills, so another repo's install cannot remove the browser.
 - Quest 3 USB perf retrieval: `make quest-perf`
-- The `file:../mux-xr` dependency follows the sibling checkout's HEAD, so a local install can carry a different `@par/xr-workspace` than the pinned SHA. For CI parity, gate in a tree with `mux-xr` at the pinned SHA beside it, as CI checks out.
+- The `file:../mux-xr` dependency follows the sibling checkout's HEAD, so a local install can carry a different `@par/xr-workspace` than the pinned SHA. `make gate-pinned` runs `checkall-ci` in a snapshot of the working tree (uncommitted changes included) beside `mux-xr` at the pinned commit, as CI checks out.
 
 ## Non-Negotiables
 

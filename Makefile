@@ -1,4 +1,4 @@
-.PHONY: install prepare-assets build iwer-build test lint fmt typecheck checkall checkall-ci pre-commit dev dev-start dev-stop dev-restart preview xr-emu xr-p1 xr-p2 pw-browsers quest-perf model-check
+.PHONY: install prepare-assets build iwer-build test lint fmt typecheck checkall checkall-ci gate-pinned pre-commit dev dev-start dev-stop dev-restart preview xr-emu xr-p1 xr-p2 pw-browsers quest-perf model-check
 
 install:
 	bun install --frozen-lockfile
@@ -28,6 +28,9 @@ checkall: lint typecheck test build
 
 checkall-ci: checkall
 	gitleaks dir . --redact --no-banner
+
+gate-pinned:
+	bash scripts/gate-pinned.sh
 
 pre-commit:
 	pre-commit run --all-files
