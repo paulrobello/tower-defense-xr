@@ -49,14 +49,19 @@ export function gridPatch(
   return { vertices, indices };
 }
 
-export function median(values: readonly number[]): number {
-  return [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)] ?? 0;
+/** The quickest of several timed runs: the one no other process on the host interrupted. */
+export function fastest(values: readonly number[]): number {
+  return Math.min(...values);
 }
 
 /**
- * Build time of a three.js Octree over the mesh. Its superlinear build stalled Quest 3 for
- * about a second per tracker mesh update, so the room-mesh tree is checked against it on the
- * same machine rather than against a wall-clock deadline that differs per host.
+ * Quickest of `runs` builds of a three.js Octree over the mesh. Its superlinear build stalled
+ * Quest 3 for about a second per tracker mesh update, so the room-mesh tree is checked against
+ * it on the same machine rather than against a wall-clock deadline that differs per host.
+ *
+ * Both sides are timed by their quickest run. A grid build takes a few milliseconds, and on a
+ * loaded host other processes stretch most of its runs a hundredfold, which drags a median far
+ * more than it drags the median of a build that takes a second.
  */
 export function octreeBuildMs(vertices: Float32Array, indices: Uint32Array, runs: number): number {
   const samples: number[] = [];
@@ -75,5 +80,5 @@ export function octreeBuildMs(vertices: Float32Array, indices: Uint32Array, runs
     tree.build();
     samples.push(performance.now() - started);
   }
-  return median(samples);
+  return fastest(samples);
 }

@@ -1,7 +1,7 @@
 import { Box3, Matrix4, Ray, Triangle, Vector3 } from 'three';
 import { describe, expect, it } from 'vitest';
 import { createRoomMeshFlightTest, createRoomMeshFloorHeight } from '../src/mr/flight-collision.ts';
-import { gridPatch, median, octreeBuildMs, seededRandom } from './room-mesh-fixtures.ts';
+import { fastest, gridPatch, octreeBuildMs, seededRandom } from './room-mesh-fixtures.ts';
 
 describe('createRoomMeshFlightTest', () => {
   it('builds at least six times faster than an octree over the same wall', () => {
@@ -15,7 +15,7 @@ describe('createRoomMeshFlightTest', () => {
       ]);
       samples.push(performance.now() - started);
     }
-    const treeMs = median(samples.slice(1));
+    const treeMs = fastest(samples.slice(1));
     expect(
       treeMs * 6,
       `tree ${treeMs.toFixed(2)} ms vs octree ${octreeMs.toFixed(1)} ms`,

@@ -3,21 +3,21 @@ import { describe, expect, it } from 'vitest';
 import { createRoomMeshRaycast, getRoomMeshTree } from '../src/mr/mesh-raycast.ts';
 import type { RoomSurface, RoomSurfaceModel } from '../src/mr/room-scan.ts';
 import {
+  fastest,
   gridPatch,
   type MeshGeometry,
-  median,
   octreeBuildMs,
   seededRandom,
 } from './room-mesh-fixtures.ts';
 
-function medianBuildMs(vertices: Float32Array, indices: Uint32Array, runs: number): number {
+function fastestBuildMs(vertices: Float32Array, indices: Uint32Array, runs: number): number {
   const samples: number[] = [];
   for (let run = 0; run < runs; run += 1) {
     const started = performance.now();
     getRoomMeshTree(new Float32Array(vertices), new Uint32Array(indices), 1);
     samples.push(performance.now() - started);
   }
-  return median(samples);
+  return fastest(samples);
 }
 
 function meshSurface(geometry: MeshGeometry, worldMatrix: Matrix4): RoomSurface {
@@ -61,8 +61,8 @@ describe('getRoomMeshTree', () => {
   it('builds at least ten times faster than an octree over the same mesh', () => {
     const { vertices, indices } = gridPatch(65, 65, 15.1, 19.84, 0.004);
     const octreeMs = octreeBuildMs(vertices, indices, 3);
-    medianBuildMs(vertices, indices, 1);
-    const treeMs = medianBuildMs(vertices, indices, 5);
+    fastestBuildMs(vertices, indices, 1);
+    const treeMs = fastestBuildMs(vertices, indices, 5);
     expect(
       treeMs * 10,
       `tree ${treeMs.toFixed(2)} ms vs octree ${octreeMs.toFixed(1)} ms`,
