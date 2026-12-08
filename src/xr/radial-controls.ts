@@ -65,6 +65,7 @@ import { configureFonts } from '../ui/fonts.ts';
 import { createTacticalAtlas, type TacticalAtlasResource } from '../ui/tactical-atlas.ts';
 import {
   type PlacedTurretRecord,
+  type StagedShaders,
   type TurretPlacementController,
   XR_CONTROLLER_RAY_REACH_M,
 } from './placement.ts';
@@ -192,10 +193,69 @@ export interface XrRadialControls {
       event: XRInputSourceEvent,
     ) => ((selection: XRInputSourceEvent) => void) | null,
   ): () => void;
+  /** Builds both wheels and shows them to the load veil; the first opening then costs nothing. */
+  stageShaders(camera: THREE.Camera): StagedShaders;
   close(): void;
   reset(): void;
   dispose(): void;
 }
+
+export interface BuiltWheel {
+  readonly menu: RadialMenu<RadialActionId>;
+  readonly skin: ReturnType<typeof skinRadialMenu>;
+  /** The wedges the wheel was built with. Its layout follows them, so another set needs another wheel. */
+  readonly ids: readonly RadialActionId[];
+}
+
+/**
+ * Wheels kept between openings, one per context. Building one on every opening linked its shaders
+ * and uploaded its geometry again each time.
+ */
+export function createWheelStore(
+  build: (context: RadialContextMode, items: readonly RadialItemDescriptor[]) => BuiltWheel,
+) {
+  const wheels = new Map<RadialContextMode, BuiltWheel>();
+  const release = (wheel: BuiltWheel): void => {
+    wheel.skin.dispose();
+    wheel.menu.root.removeFromParent();
+    wheel.menu.dispose();
+  };
+  return {
+    get(context: RadialContextMode, items: readonly RadialItemDescriptor[]): BuiltWheel {
+      const kept = wheels.get(context);
+      if (kept && sameWedges(kept.ids, items)) return kept;
+      if (kept) release(kept);
+      const wheel = build(context, items);
+      wheels.set(context, wheel);
+      return wheel;
+    },
+    clear(): void {
+      for (const wheel of wheels.values()) release(wheel);
+      wheels.clear();
+    },
+    /** Takes every other context's wheel out of the scene. A closed one could still catch a ray. */
+    parkExcept(context: RadialContextMode): void {
+      for (const [keptContext, wheel] of wheels) {
+        if (keptContext !== context) wheel.menu.root.removeFromParent();
+      }
+    },
+  };
+}
+
+function sameWedges(
+  ids: readonly RadialActionId[],
+  items: readonly RadialItemDescriptor[],
+): boolean {
+  return items.length === ids.length && items.every((item, index) => item.id === ids[index]);
+}
+
+// A turret with every command available, so the staged wheel carries every wedge.
+const STAGED_TURRET: RadialTurretTarget = {
+  id: 'staged',
+  kind: 'autocannon',
+  tier: 'T1',
+  priority: 'first',
+};
 
 const RADIAL_TURRET_LABELS: Readonly<Record<TurretKind, string>> = {
   autocannon: 'M44 Autocannon',
@@ -407,6 +467,18 @@ export function createXrRadialControls(options: XrRadialControlsOptions): XrRadi
   const theme: Partial<RadialMenuTheme> = { ...BASTION_RADIAL_THEME, ...options.theme };
   const atlas = options.atlas ?? createTacticalAtlas();
   let skin: ReturnType<typeof skinRadialMenu> | undefined;
+  const wheels = createWheelStore((wheelContext, items) => {
+    const menu = createRadialMenu<RadialActionId>({
+      items: items.map((item) => ({ id: item.id, label: item.label.split('\n')[0] ?? item.label })),
+      theme,
+      centerLabel: wheelContext === 'turret' ? 'Close' : 'Cancel',
+    });
+    return {
+      menu,
+      skin: skinRadialMenu(menu.root, items, atlas, theme.text),
+      ids: items.map((item) => item.id),
+    };
+  });
 
   const root = new THREE.Group();
   root.name = 'rift-bastion-xr-radial-host';
@@ -645,21 +717,53 @@ export function createXrRadialControls(options: XrRadialControlsOptions): XrRadi
     controllerRays.clear();
   }
 
-  function discardMenu(): void {
+  function discardWheels(): void {
     closeMenu();
-    if (menu) {
-      skin?.dispose();
-      skin = undefined;
-      menu.root.removeFromParent();
-      menu.dispose();
-      menu = null;
-    }
+    wheels.clear();
+    menu = null;
+    skin = undefined;
     nav = null;
     context = null;
     targetTurret = null;
     activeItems = [];
     lastBuildState = null;
     disabledActions.clear();
+  }
+
+  function stageShaders(camera: THREE.Camera): StagedShaders {
+    const buildState = resolveBuildState();
+    const staged = [
+      wheels.get('build', buildBuildWheelItems(buildState)),
+      wheels.get('turret', buildTurretCommandWheelItems(STAGED_TURRET, buildState.credits)),
+    ];
+    // In front of the camera, so the veil's frames draw them and their buffers upload there.
+    camera.getWorldPosition(root.position);
+    root.position.add(camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(0.6));
+    camera.getWorldQuaternion(root.quaternion);
+    for (const { menu: stagedMenu } of staged) {
+      root.add(stagedMenu.root);
+      stagedMenu.root.visible = true;
+    }
+    return {
+      async settle() {
+        // Label text is shaped after it is first drawn, so wait for it while the wheels are up.
+        const pending: Promise<void>[] = [];
+        for (const { menu: stagedMenu } of staged) {
+          stagedMenu.root.traverse((node) => {
+            if (node.userData.labelSyncPromise instanceof Promise) {
+              pending.push(node.userData.labelSyncPromise as Promise<void>);
+            }
+          });
+        }
+        await Promise.all(pending);
+      },
+      unstage() {
+        for (const { menu: stagedMenu } of staged) {
+          stagedMenu.root.visible = false;
+          stagedMenu.root.removeFromParent();
+        }
+      },
+    };
   }
 
   function openMenuForSource(
@@ -669,18 +773,16 @@ export function createXrRadialControls(options: XrRadialControlsOptions): XrRadi
     turret: RadialTurretTarget | null,
     viewerTransform: XRRigidTransform,
   ): void {
-    discardMenu();
+    closeMenu();
     context = nextContext;
     targetTurret = turret;
     activeItems = items;
+    lastBuildState = null;
     disabledActions = new Set(items.filter((item) => item.disabled).map((item) => item.id));
 
-    menu = createRadialMenu<RadialActionId>({
-      items: items.map((item) => ({ id: item.id, label: item.label.split('\n')[0] ?? item.label })),
-      theme,
-      centerLabel: nextContext === 'turret' ? 'Close' : 'Cancel',
-    });
-    skin = skinRadialMenu(menu.root, items, atlas, theme.text);
+    ({ menu, skin } = wheels.get(nextContext, items));
+    skin.updateItems(items);
+    wheels.parkExcept(nextContext);
     root.add(menu.root);
 
     nav = createStickRadialNavigation<RadialActionId, XRInputSource>({
@@ -814,7 +916,13 @@ export function createXrRadialControls(options: XrRadialControlsOptions): XrRadi
   }
 
   function reset(): void {
-    discardMenu();
+    closeMenu();
+    nav = null;
+    context = null;
+    targetTurret = null;
+    activeItems = [];
+    lastBuildState = null;
+    disabledActions.clear();
     stickPressedBySource.clear();
     gripPressedSources.clear();
     widgetGrab = null;
@@ -1219,6 +1327,7 @@ export function createXrRadialControls(options: XrRadialControlsOptions): XrRadi
         session.removeEventListener('selectend', onSelectEnd);
       };
     },
+    stageShaders,
     close() {
       closeMenu();
     },
@@ -1227,6 +1336,7 @@ export function createXrRadialControls(options: XrRadialControlsOptions): XrRadi
       if (disposed) return;
       disposed = true;
       reset();
+      discardWheels();
       stopKeepAbove();
       stopKeepRaysAbove();
       root.removeFromParent();

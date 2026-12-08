@@ -1,6 +1,6 @@
 import { createScalableLabel, setScalableLabelColor, updateScalableLabel } from '@par/xr-workspace';
 import * as THREE from 'three';
-import type { TacticalAtlasResource } from '../ui/tactical-atlas.ts';
+import type { TacticalAtlasResource, TacticalIconAtlas } from '../ui/tactical-atlas.ts';
 import type { RadialActionId, RadialItemDescriptor } from './radial-controls.ts';
 
 export const BASTION_RADIAL_THEME = {
@@ -33,6 +33,32 @@ function brushedSurface(): THREE.DataTexture {
   return grain;
 }
 
+const ICON_SIZE = 0.068;
+
+interface Wedge {
+  readonly fill: THREE.MeshBasicMaterial;
+  readonly label: THREE.Mesh;
+  readonly badge: THREE.Mesh | null;
+  /** The icon plane under the label, once the atlas has loaded. */
+  decal: THREE.Mesh | null;
+  /** The atlas cell the decal reads. */
+  icon: string | undefined;
+  disabled: boolean;
+}
+
+/** A decal plane whose texture coordinates read one cell of the icon atlas. */
+function iconGeometry(iconName: string, atlas: TacticalIconAtlas): THREE.PlaneGeometry | null {
+  const cell = atlas.icons[iconName];
+  if (!cell) return null;
+  const [x, y, w, h] = cell.rect;
+  const geometry = new THREE.PlaneGeometry(ICON_SIZE, ICON_SIZE);
+  const uv = geometry.getAttribute('uv');
+  for (let i = 0; i < uv.count; i++) {
+    uv.setXY(i, (x + uv.getX(i) * w) / atlas.width, 1 - (y + (1 - uv.getY(i)) * h) / atlas.height);
+  }
+  return geometry;
+}
+
 export function skinRadialMenu(
   root: THREE.Group,
   items: readonly RadialItemDescriptor[],
@@ -41,20 +67,15 @@ export function skinRadialMenu(
 ) {
   const materials: THREE.Material[] = [];
   const geometries: THREE.BufferGeometry[] = [];
-  const wedges = new Map<
-    RadialActionId,
-    {
-      readonly fill: THREE.MeshBasicMaterial;
-      readonly label: THREE.Mesh;
-      readonly badge: THREE.Mesh | null;
-      disabled: boolean;
-    }
-  >();
+  const wedges = new Map<RadialActionId, Wedge>();
   const fills: THREE.MeshBasicMaterial[] = [];
   let settled = false;
   let disposed = false;
   const grain = brushedSurface();
   let iconMaterial: THREE.MeshBasicMaterial | undefined;
+  let atlasLoaded: TacticalIconAtlas | null = null;
+  // A wheel outlives its items, so a wedge shows whatever icon its item carries now.
+  const iconById = new Map<RadialActionId, string | undefined>();
   const contents = root.getObjectByName('radial-menu-contents');
   const noHit = () => {};
   for (const group of contents?.children ?? []) {
@@ -125,21 +146,24 @@ export function skinRadialMenu(
       text.renderOrder = 4;
       label.add(badge);
     }
-    wedges.set(item.id, { fill: fill.material, label, badge, disabled: item.disabled });
+    iconById.set(item.id, item.icon);
+    const wedge: Wedge = {
+      fill: fill.material,
+      label,
+      badge,
+      decal: null,
+      icon: undefined,
+      disabled: item.disabled,
+    };
+    wedges.set(item.id, wedge);
     void atlas.get().then((loaded) => {
-      if (disposed || !loaded || !item.icon) return;
-      const cell = loaded.icons[item.icon];
-      if (!cell) return;
-      const [x, y, w, h] = cell.rect;
-      const geometry = new THREE.PlaneGeometry(0.068, 0.068);
-      const uv = geometry.getAttribute('uv');
-      for (let i = 0; i < uv.count; i++) {
-        uv.setXY(
-          i,
-          (x + uv.getX(i) * w) / loaded.width,
-          1 - (y + (1 - uv.getY(i)) * h) / loaded.height,
-        );
-      }
+      if (disposed || !loaded) return;
+      atlasLoaded = loaded;
+      // The item may have changed while the atlas was loading.
+      const iconName = iconById.get(item.id);
+      if (!iconName) return;
+      const geometry = iconGeometry(iconName, loaded);
+      if (!geometry) return;
       iconMaterial ??= new THREE.MeshBasicMaterial({
         map: loaded.texture,
         depthTest: false,
@@ -148,13 +172,15 @@ export function skinRadialMenu(
         toneMapped: false,
       });
       const decal = new THREE.Mesh(geometry, iconMaterial);
-      decal.name = `bastion-icon-${item.icon}`;
+      decal.name = `bastion-icon-${iconName}`;
       decal.position.set(0, 0.047, 0.007);
       decal.renderOrder = 3;
       decal.raycast = noHit;
       title.position.y = -0.009;
       label.add(decal);
       geometries.push(geometry);
+      wedge.decal = decal;
+      wedge.icon = iconName;
     });
   }
   function updateItems(nextItems: readonly RadialItemDescriptor[]): void {
@@ -162,6 +188,18 @@ export function skinRadialMenu(
       const wedge = wedges.get(item.id);
       if (!wedge) continue;
       wedge.disabled = item.disabled;
+      iconById.set(item.id, item.icon);
+      if (wedge.decal && item.icon && item.icon !== wedge.icon && atlasLoaded) {
+        const geometry = iconGeometry(item.icon, atlasLoaded);
+        if (geometry) {
+          wedge.decal.geometry.dispose();
+          geometries.splice(geometries.indexOf(wedge.decal.geometry), 1);
+          geometries.push(geometry);
+          wedge.decal.geometry = geometry;
+          wedge.decal.name = `bastion-icon-${item.icon}`;
+          wedge.icon = item.icon;
+        }
+      }
       const [name, detail] = item.label.split('\n');
       const title = wedge.label.userData.labelTextObject;
       if (name && wedge.label.userData.labelText !== name) {

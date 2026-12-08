@@ -519,6 +519,14 @@ export function createRuntimeAssetLibrary(
       scene.add(staging);
       try {
         await renderer.compileAsync(scene, camera);
+        // WebGL compileAsync skips the shadow pass. Include offscreen casters in one draw
+        // before launch so first use does not link the skinned and rigid depth variants.
+        if (renderer.shadowMap?.enabled) {
+          staging.traverse((node) => {
+            if (node instanceof THREE.Mesh && node.castShadow) node.frustumCulled = false;
+          });
+          renderer.render(scene, camera);
+        }
       } catch {
         // Ignore mock renderer compileAsync errors
       } finally {

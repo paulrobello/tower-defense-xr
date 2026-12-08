@@ -158,6 +158,9 @@ export function createLightingController(
   }
 
   const emptyWallGeometry = new THREE.BufferGeometry();
+  // Match the receiver's position attribute so precompilation uses the live shader variant.
+  emptyWallGeometry.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
+  emptyWallGeometry.setIndex([]);
   const wallFlashes: WallFlashSlot[] = [];
   for (let i = 0; i < MAX_TRANSIENT_POINT_LIGHTS; i += 1) {
     const material = new THREE.ShaderMaterial({

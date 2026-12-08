@@ -46,7 +46,7 @@ vi.mock('troika-three-text', async (importOriginal) => {
   };
 });
 
-import { OVERLAY_RENDER_ORDER } from '@par/xr-workspace';
+import { createRadialMenu, OVERLAY_RENDER_ORDER } from '@par/xr-workspace';
 import {
   HARD_TURRET_CAP,
   HOVER_POD_MAX_DEPTH_M,
@@ -63,12 +63,18 @@ import { createCalibrationController, type HeadsetPose } from '../src/xr/calibra
 import { createTurretPlacementController } from '../src/xr/placement.ts';
 import {
   BOTH_STICK_RECENTER_HOLD_SEC,
+  type BuiltWheel,
   buildBuildWheelItems,
   buildTurretCommandWheelItems,
+  createWheelStore,
   createXrRadialControls,
   nextTargetPriority,
+  type RadialActionId,
+  type RadialContextMode,
+  type RadialItemDescriptor,
   type RadialTurretTarget,
 } from '../src/xr/radial-controls.ts';
+import { BASTION_RADIAL_THEME } from '../src/xr/radial-skin.ts';
 
 interface FakeControllerSpec {
   handedness: XRHandedness;
@@ -223,6 +229,134 @@ function settleRadialAnimation(
   }
   return time;
 }
+
+/** Wedge action ids of a built wheel, in layout order. The Cancel disc is left out. */
+function wedgeIds(wheel: THREE.Object3D): string[] {
+  return (wheel.getObjectByName('radial-menu-contents')?.children ?? [])
+    .map((group) => group.userData.radialAction as string | undefined)
+    .filter((action): action is string => action !== undefined && action !== 'cancel');
+}
+
+/** The fill material of the wedge that carries `action` on a built wheel. */
+function wedgeFill(wheel: THREE.Object3D, action: string): THREE.MeshBasicMaterial {
+  const fill = wheel
+    .getObjectByName('radial-menu-contents')
+    ?.children.find((group) => group.userData.radialAction === action)
+    ?.children.find(
+      (child): child is THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial> =>
+        child instanceof THREE.Mesh &&
+        !child.userData.labelTextObject &&
+        child.name !== 'radial-outline',
+    );
+  if (!fill) throw new Error(`expected a fill for ${action}`);
+  return fill.material;
+}
+
+/** Opens and dismisses the wheel with stick clicks, letting each animation settle. */
+function createStickDriver(
+  radial: ReturnType<typeof createXrRadialControls>,
+  right: ReturnType<typeof createFakeController>,
+) {
+  const controllers = [right];
+  let timeMs = 1000;
+  const click = (): void => {
+    right.setState({ stickClick: true });
+    timeMs += 16;
+    const xr = createFakeXrFrame(controllers);
+    radial.update(xr.frame, xr.referenceSpace, timeMs);
+    right.setState({ stickClick: false });
+  };
+  const first = createFakeXrFrame(controllers);
+  radial.update(first.frame, first.referenceSpace, timeMs);
+  return {
+    /** Returns the wheel that is now open and interactive. */
+    open(): THREE.Object3D {
+      click();
+      timeMs = settleRadialAnimation(radial, controllers, timeMs);
+      const wheel = radial.root.getObjectByName('radial-menu');
+      if (!radial.interactive || !wheel) throw new Error('expected the wheel to open');
+      return wheel;
+    },
+    dismiss(): void {
+      click();
+      timeMs = settleRadialAnimation(radial, controllers, timeMs, 3, 100);
+    },
+  };
+}
+
+describe('Radial Wheel Store', () => {
+  const items = (...ids: RadialActionId[]): RadialItemDescriptor[] =>
+    ids.map((id) => ({ id, label: id, icon: 'unused', disabled: false }));
+
+  /** A wheel with a real menu and a skin that only records its release. */
+  const build = (
+    context: RadialContextMode,
+    wheelItems: readonly RadialItemDescriptor[],
+  ): BuiltWheel => {
+    const menu = createRadialMenu<RadialActionId>({
+      items: wheelItems.map((item) => ({ id: item.id, label: item.label })),
+      theme: BASTION_RADIAL_THEME,
+      centerLabel: context === 'turret' ? 'Close' : 'Cancel',
+    });
+    return {
+      menu,
+      skin: { dispose: vi.fn() } as unknown as BuiltWheel['skin'],
+      ids: wheelItems.map((item) => item.id),
+    };
+  };
+
+  it('keeps a wheel while its items keep the same wedges, and replaces it when they change', () => {
+    const scene = new THREE.Scene();
+    const store = createWheelStore(build);
+
+    const first = store.get('build', items('build:autocannon', 'build:rail-sniper'));
+    scene.add(first.menu.root);
+    const released: THREE.Material[] = [];
+    for (const material of first.menu.root.children.flatMap((child) => {
+      const meshes: THREE.Mesh[] = [];
+      child.traverse((node) => {
+        if (node instanceof THREE.Mesh) meshes.push(node);
+      });
+      return meshes.flatMap((mesh) =>
+        Array.isArray(mesh.material) ? mesh.material : [mesh.material],
+      );
+    })) {
+      material.addEventListener('dispose', () => released.push(material));
+    }
+
+    // Other labels on the same wedges still fit the wheel that was built.
+    expect(
+      store.get('build', [
+        { id: 'build:autocannon', label: 'Relabelled', icon: 'unused', disabled: true },
+        { id: 'build:rail-sniper', label: 'Relabelled too', icon: 'unused', disabled: false },
+      ]),
+    ).toBe(first);
+    expect(released).toEqual([]);
+
+    // Another wedge set needs another layout, so the old wheel is released.
+    const second = store.get(
+      'build',
+      items('build:autocannon', 'build:rail-sniper', 'wave:launch'),
+    );
+    expect(second).not.toBe(first);
+    expect(wedgeIds(second.menu.root)).toEqual([
+      'build:autocannon',
+      'build:rail-sniper',
+      'wave:launch',
+    ]);
+    expect(first.skin.dispose).toHaveBeenCalledOnce();
+    expect(first.menu.root.parent).toBeNull();
+    expect(released.length).toBeGreaterThan(0);
+
+    // A different order is another layout as well.
+    const third = store.get('build', items('wave:launch', 'build:rail-sniper', 'build:autocannon'));
+    expect(third).not.toBe(second);
+    expect(second.skin.dispose).toHaveBeenCalledOnce();
+
+    store.clear();
+    expect(third.skin.dispose).toHaveBeenCalledOnce();
+  });
+});
 
 describe('Radial Wheel Context Builders (Build & Turret Command)', () => {
   it('computes live affordability badges and disables unaffordable or capped turrets', () => {
@@ -442,6 +576,130 @@ describe('XR Radial Controls (Build Wheel, Turret Command Wheel, Grip Suppressio
     radial.update(xr.frame, xr.referenceSpace, t);
     expect(radial.isOpen).toBe(false);
 
+    radial.dispose();
+  });
+
+  it('keeps a built wheel between openings and only releases it with the controls', () => {
+    const scene = new THREE.Scene();
+    const bus = createActionBus();
+    let aimedTurret: RadialTurretTarget | null = null;
+    const radial = createXrRadialControls({
+      scene,
+      actionBus: bus,
+      getBuildState: () => ({ credits: 320, activeTurretCount: 1, canLaunchWave: true }),
+      getAimedTurret: () => aimedTurret,
+    });
+    const right = createFakeController({
+      handedness: 'right',
+      position: new THREE.Vector3(0.25, 1.2, -0.2),
+    });
+    const stick = createStickDriver(radial, right);
+
+    const buildWheel = stick.open();
+    expect(wedgeIds(buildWheel)).toEqual(radial.items.map((item) => item.id));
+    // The menu's own materials. A disposed one takes its compiled shader with it.
+    const materials = new Set(wedgeIds(buildWheel).map((action) => wedgeFill(buildWheel, action)));
+    const released: THREE.Material[] = [];
+    for (const material of materials) {
+      material.addEventListener('dispose', () => released.push(material));
+    }
+
+    stick.dismiss();
+    const reopened = stick.open();
+    expect(reopened).toBe(buildWheel);
+    expect(wedgeIds(reopened)).toEqual(radial.items.map((item) => item.id));
+    expect(released).toEqual([]);
+
+    // The other context has a wheel of its own; each one waits for its next opening.
+    stick.dismiss();
+    aimedTurret = { id: 'turret-7', kind: 'cryo-arc', tier: 'T1', priority: 'first' };
+    const turretWheel = stick.open();
+    expect(turretWheel).not.toBe(buildWheel);
+    expect(wedgeIds(turretWheel)).toEqual(radial.items.map((item) => item.id));
+    stick.dismiss();
+    aimedTurret = null;
+    expect(stick.open()).toBe(buildWheel);
+    expect(released).toEqual([]);
+
+    stick.dismiss();
+    radial.reset();
+    expect(released).toEqual([]);
+    radial.dispose();
+    expect(released).toHaveLength(materials.size);
+  });
+
+  it('gives a wedge its enabled fill colour back when a later opening can afford it', () => {
+    const scene = new THREE.Scene();
+    let credits = 0;
+    const radial = createXrRadialControls({
+      scene,
+      actionBus: createActionBus(),
+      getBuildState: () => ({ credits, activeTurretCount: 0, canLaunchWave: true }),
+      getAimedTurret: () => null,
+    });
+    const right = createFakeController({
+      handedness: 'right',
+      position: new THREE.Vector3(0.25, 1.2, -0.2),
+    });
+    const stick = createStickDriver(radial, right);
+
+    // Nothing is affordable at zero credits; the wave wedge stays enabled.
+    const starved = stick.open();
+    const enabled = wedgeFill(starved, 'wave:launch').color.getHex();
+    expect(wedgeFill(starved, 'build:autocannon').color.getHex()).not.toBe(enabled);
+
+    stick.dismiss();
+    credits = 1000;
+    const funded = stick.open();
+    expect(wedgeFill(funded, 'build:autocannon').color.getHex()).toBe(enabled);
+    radial.dispose();
+  });
+
+  it('stages both wheels for the load veil, and the first opening uses what was staged', async () => {
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(0, 1.4, 1.5);
+    camera.lookAt(0, 1, 0);
+    camera.updateMatrixWorld();
+    const radial = createXrRadialControls({
+      scene,
+      actionBus: createActionBus(),
+      getBuildState: () => ({ credits: 320, activeTurretCount: 1, canLaunchWave: true }),
+      getAimedTurret: () => null,
+    });
+
+    const staged = radial.stageShaders(camera);
+    const wheels: THREE.Object3D[] = [];
+    scene.traverse((node) => {
+      if (node.name === 'radial-menu') wheels.push(node);
+    });
+    expect(wheels).toHaveLength(2);
+    // Drawn where the veil's frames can see them, so their buffers upload there too.
+    expect(wheels.every((wheel) => wheel.visible)).toBe(true);
+    const host = scene.getObjectByName('rift-bastion-xr-radial-host');
+    if (!host) throw new Error('expected the radial host');
+    const ahead = camera.getWorldDirection(new THREE.Vector3());
+    expect(host.position.clone().sub(camera.position).dot(ahead)).toBeGreaterThan(0);
+    await staged.settle?.();
+
+    staged.unstage();
+    expect(wheels.every((wheel) => wheel.parent === null)).toBe(true);
+
+    const right = createFakeController({
+      handedness: 'right',
+      position: new THREE.Vector3(0.25, 1.2, -0.2),
+    });
+    const controllers = [right];
+    right.setState({ stickClick: true });
+    const xr = createFakeXrFrame(controllers);
+    radial.update(xr.frame, xr.referenceSpace, 1000);
+    const buildWheel = wheels.find((wheel) =>
+      wheel
+        .getObjectByName('radial-menu-contents')
+        ?.children.some((group) => group.userData.radialAction === 'build:autocannon'),
+    );
+    expect(scene.getObjectByName('radial-menu')).toBe(buildWheel);
+    expect(radial.isOpen).toBe(true);
     radial.dispose();
   });
 

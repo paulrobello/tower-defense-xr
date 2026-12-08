@@ -204,6 +204,11 @@ try {
 
   buildId = await page.evaluate(() => window.__APP_BUILD ?? null);
 
+  // The load veil has lifted by now, so every shader the game uses in play should already exist.
+  const programKeysAtLaunch = await page.evaluate(() =>
+    window.__riftBastionApp.shell.renderer.info.programs.map((program) => program.cacheKey),
+  );
+
   // =========================================================================
   // 1. Enter `immersive-ar` at seated 1.2 m (`front-180` Play Arc), Lock Core,
   //    and build `autocannon` (surface-clamp) + `rail-sniper` (hover-pod) via
@@ -372,6 +377,56 @@ try {
 
     return { opened, selected };
   };
+
+  const reopenedWheel = await page.evaluate(async () => {
+    const emu = window.__xrEmu;
+    const { app, renderer } = emu.ctx();
+    const right = emu.device.controllers.right;
+    right.position.set(0.25, 1.05, -0.25);
+    right.quaternion.set(0, 0, 0, 1);
+    right.updateAxes('thumbstick', 0, 0);
+    await emu.frames(2);
+
+    const open = async () => {
+      right.updateButtonValue('thumbstick', 1);
+      await emu.frames(2);
+      right.updateButtonValue('thumbstick', 0);
+      await emu.frames(2);
+      for (let i = 0; i < 180 && !app.radialControls.interactive; i += 1) await emu.frames(1);
+      if (!app.radialControls.interactive || app.radialControls.context !== 'build') {
+        throw new Error('Expected an interactive build wheel');
+      }
+    };
+
+    await open();
+    app.radialControls.close();
+    for (let i = 0; i < 180 && app.radialControls.isModal; i += 1) await emu.frames(1);
+    if (app.radialControls.isModal) throw new Error('Expected first build wheel to close');
+
+    const gl = renderer.getContext();
+    const counts = { linkProgram: 0, bufferData: 0, bufferSubData: 0 };
+    const originals = Object.keys(counts).map((name) => [name, gl[name]]);
+    for (const [name, original] of originals) {
+      gl[name] = function (...args) {
+        counts[name] += 1;
+        return original.apply(this, args);
+      };
+    }
+    try {
+      await open();
+      await emu.frames(2);
+    } finally {
+      for (const [name, original] of originals) gl[name] = original;
+    }
+    app.radialControls.close();
+    for (let i = 0; i < 180 && app.radialControls.isModal; i += 1) await emu.frames(1);
+    return counts;
+  });
+  record(
+    'xr-reopen-build-wheel-reuses-gpu-buffers-and-programs',
+    reopenedWheel.linkProgram === 0 && reopenedWheel.bufferData === 0,
+    reopenedWheel,
+  );
 
   // 1a. Select `build:autocannon` via live Radial Build Wheel and place it on a room surface (`surface-clamp`)
   const radialAutocannon = await selectBuildActionFromRadialWheel(
@@ -576,6 +631,23 @@ try {
     // Launch Wave 1 via the spatial Tactical HUD primary button (`Launch Wave`)
     const launched = app.tacticalHud.activate('primary-action');
     await emu.frames(3);
+
+    const right = emu.device.controllers.right;
+    right.position.set(0.25, 1.05, -0.25);
+    right.quaternion.set(0, 0, 0, 1);
+    right.updateAxes('thumbstick', 0, 0);
+    right.updateButtonValue('thumbstick', 1);
+    await emu.frames(2);
+    right.updateButtonValue('thumbstick', 0);
+    await emu.frames(2);
+    if (
+      app.state.phase !== 'wave' ||
+      !app.radialControls.isOpen ||
+      app.radialControls.context !== 'build'
+    ) {
+      throw new Error('Expected the build wheel to reopen during Wave 1');
+    }
+    app.radialControls.close();
 
     // Feed the initial Wave 1 `portal-opened` event from eventHistory into threatChevrons and
     // turn head yaw 90 deg left so both the opened portal and approaching near-Core enemies lie off-FOV
@@ -856,6 +928,20 @@ try {
       resultPanelSettings.resultReturned,
     resultPanelSettings,
   );
+
+  // Nothing may link a shader after launch. A program linked in play hitches the frame it links in,
+  // so this covers session entry, both wheels, both waves, the result panel and Settings.
+  const programsLinkedAfterLaunch = await page.evaluate((launchKeys) => {
+    const known = new Set(launchKeys);
+    return window.__riftBastionApp.shell.renderer.info.programs
+      .map((program) => program.cacheKey)
+      .filter((key) => !known.has(key))
+      .map((key) => key.slice(0, 48));
+  }, programKeysAtLaunch);
+  record('xr-links-no-shader-program-after-launch', programsLinkedAfterLaunch.length === 0, {
+    count: programsLinkedAfterLaunch.length,
+    keys: programsLinkedAfterLaunch.slice(0, 6),
+  });
 
   // Clean XR session exit
   await page.evaluate(() => window.__riftBastionApp?.shell.xr.exit());

@@ -81,7 +81,11 @@ import {
   type PortalAnchor,
   yawFromForward,
 } from './xr/calibration.ts';
-import { createTurretPlacementController, type TurretPlacementController } from './xr/placement.ts';
+import {
+  createTurretPlacementController,
+  type StagedShaders,
+  type TurretPlacementController,
+} from './xr/placement.ts';
 import {
   createXrRadialControls,
   turretKindFromRadialAction,
@@ -184,6 +188,21 @@ const CORE_FOOTPRINT_RADIUS_M = 0.22;
 const TURRET_FOOTPRINT_RADIUS_M = 0.05;
 const FLOOR_TURRET_SAMPLES = 4;
 const roundMm = (value: number): number => Math.round(value * 1000) / 1000;
+
+/** Resolves after the renderer has drawn `count` more frames. */
+function nextFrames(count: number): Promise<void> {
+  return new Promise((resolve) => {
+    const step = (): void => {
+      if (count <= 1) {
+        resolve();
+        return;
+      }
+      count -= 1;
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+}
 
 function toPortalApertures(portals: readonly PortalAnchor[]): PortalAperture[] {
   const defaultRx = RIFT_PORTAL_SPEC.apertureWidthM * 0.5;
@@ -468,7 +487,7 @@ export function mountApp(container: HTMLElement): AppRuntime {
   });
   // Parts that only build their visuals later add a staging function here. Whatever they stage
   // is in the scene while the veil compiles shaders, so nothing links a program in play.
-  const shaderStagers: Array<() => () => void> = [];
+  const shaderStagers: Array<(camera: THREE.Camera) => StagedShaders> = [];
   void assets
     .loadAll()
     .then(async (ok) => {
@@ -477,9 +496,16 @@ export function mountApp(container: HTMLElement): AppRuntime {
         return;
       }
       await tacticalAtlas.get();
-      const unstagers = shaderStagers.map((stage) => stage());
-      await assets.precompile(shell.renderer, shell.scene, shell.camera, { occlusion });
-      for (const unstage of unstagers) unstage();
+      const staged = shaderStagers.map((stage) => stage(shell.camera));
+      try {
+        // Finish staging before precompile signals launch readiness.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        for (const part of staged) await part.settle?.();
+        await nextFrames(3);
+        await assets.precompile(shell.renderer, shell.scene, shell.camera, { occlusion });
+      } finally {
+        for (const part of staged) part.unstage();
+      }
     })
     .catch(() => shell.overlay.setLoadStatus?.('Game assets failed to load. Reload to try again.'));
 
@@ -582,6 +608,9 @@ export function mountApp(container: HTMLElement): AppRuntime {
       return perfHudPanel && perfHud.xrRoot.visible ? [mainPanel, perfHudPanel] : [mainPanel];
     },
   });
+
+  // Both wheels are built and drawn behind the load veil, so no opening pays for them.
+  shaderStagers.push(radialControls.stageShaders);
 
   const tacticalHud = createTacticalHud({
     actionBus: bus,

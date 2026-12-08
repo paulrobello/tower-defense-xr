@@ -1223,11 +1223,11 @@ describe('Surface-relative & Core-relative anchor tracking sync and XR controlle
       initialCredits: 1000,
     });
 
-    const unstage = placement.stageShaders();
+    const staged = placement.stageShaders();
     expect(scene.getObjectByName('placement-ray-beam')).toBeDefined();
     expect(scene.getObjectByName('placement-ray-contact')).toBeDefined();
 
-    unstage();
+    staged.unstage();
     expect(scene.getObjectByName('placement-ray-beam')).toBeUndefined();
     expect(scene.getObjectByName('placement-ray-contact')).toBeUndefined();
     placement.dispose();

@@ -146,6 +146,25 @@ const browser = await chromium.launch(getGpuLaunchOptions({ headless: !opts.head
 let gpu = null;
 let buildId = null;
 
+// Shader programs present when each session's load veil lifted, keyed by page.
+const launchProgramKeys = new Map();
+
+// Nothing may link a shader after launch: a program linked in play hitches the frame it links in.
+async function recordProgramsLinkedAfterLaunch(session, label) {
+  const launchKeys = launchProgramKeys.get(session.page) ?? [];
+  const linked = await session.page.evaluate((knownKeys) => {
+    const known = new Set(knownKeys);
+    return window.__riftBastionApp.shell.renderer.info.programs
+      .map((program) => program.cacheKey)
+      .filter((key) => !known.has(key))
+      .map((key) => key.slice(0, 48));
+  }, launchKeys);
+  record(`xr-${label}-links-no-shader-program-after-launch`, linked.length === 0, {
+    count: linked.length,
+    keys: linked.slice(0, 8),
+  });
+}
+
 async function createEmulatedPage(url) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   await context.addInitScript({ content: `${iwerUmd}\n${pageHooks}` });
@@ -171,6 +190,14 @@ async function createEmulatedPage(url) {
     },
     undefined,
     { timeout: 15000 },
+  );
+
+  // The load veil has lifted by now, so every shader used in play should already exist.
+  launchProgramKeys.set(
+    page,
+    await page.evaluate(() =>
+      window.__riftBastionApp.shell.renderer.info.programs.map((program) => program.cacheKey),
+    ),
   );
 
   // Inject deterministic controller pose + ray helpers onto `window.__p1Helpers`.
@@ -475,6 +502,7 @@ try {
       undefined,
       { timeout: 10000 },
     );
+    await recordProgramsLinkedAfterLaunch(standingSession, 'standing');
   } finally {
     await standingSession.context.close();
   }
@@ -2250,6 +2278,7 @@ try {
       { timeout: 10000 },
     );
     record('xr-seated-clean-exit', true, { sessionEnded: true });
+    await recordProgramsLinkedAfterLaunch(seatedSession, 'seated');
   } finally {
     await seatedSession.context.close();
   }

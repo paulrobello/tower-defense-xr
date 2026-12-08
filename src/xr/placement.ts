@@ -300,6 +300,13 @@ export interface TurretPlacementControllerOptions {
 
 export const XR_CONTROLLER_RAY_REACH_M = 8;
 
+/** What a part puts in the scene for the load veil, and how to take it down again. */
+export interface StagedShaders {
+  /** Resolves once everything staged has finished what it defers, such as shaping label text. */
+  settle?(): Promise<void>;
+  unstage(): void;
+}
+
 export interface TurretPlacementController {
   readonly active: boolean;
   readonly state: Readonly<PlacementControllerState>;
@@ -328,8 +335,7 @@ export interface TurretPlacementController {
   adjustHoverDepth(deltaDepthM: number): number;
   setHoverDepth(depthM: number): number;
   resnapToSurface(): void;
-  /** Puts one controller ray in the scene for the load veil to compile, and returns the undo. */
-  stageShaders(): () => void;
+  stageShaders(): StagedShaders;
   toggleHoverMode(): TurretMountProfileId;
   raycastSurface(
     rayOrigin: Readonly<Vec3>,
@@ -2303,7 +2309,7 @@ export function createTurretPlacementController(
       ]);
       const staged = placementRays?.group.getObjectByName('placement-ray-left');
       if (staged) staged.visible = false;
-      return () => staged?.removeFromParent();
+      return { unstage: () => staged?.removeFromParent() };
     },
     subscribe(listener) {
       listeners.add(listener);
