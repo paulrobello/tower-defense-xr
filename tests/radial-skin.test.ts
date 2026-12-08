@@ -133,3 +133,100 @@ describe('radial skin icons on a wheel that is opened again', () => {
     menu.dispose();
   });
 });
+
+describe('radial skin outlines', () => {
+  it('draws each flat double-sided outline in a single pass', () => {
+    const menu = createRadialMenu<RadialActionId>({
+      items: [
+        { id: 'turret:upgrade' as RadialActionId, label: 'Upgrade' },
+        { id: 'turret:sell' as RadialActionId, label: 'Sell' },
+      ],
+      theme: BASTION_RADIAL_THEME,
+    });
+    const outlines: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>[] = [];
+    menu.root.traverse((node) => {
+      if (node.name === 'radial-outline') {
+        outlines.push(node as THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>);
+      }
+    });
+    expect(outlines.length).toBeGreaterThan(1);
+    expect(outlines.every((outline) => outline.material.side === THREE.DoubleSide)).toBe(true);
+
+    const skin = skinRadialMenu(menu.root, [item('Upgrade T1->T2\n100 CR', false)], atlas);
+
+    // A double-sided transparent mesh draws once per side unless told otherwise, and an open
+    // wheel has six of them.
+    expect(outlines.every((outline) => outline.material.forceSinglePass === true)).toBe(true);
+    skin.dispose();
+    menu.dispose();
+  });
+});
+
+describe('radial skin settled outlines', () => {
+  const threeItems = [
+    { id: 'turret:upgrade' as RadialActionId, label: 'Upgrade' },
+    { id: 'turret:sell' as RadialActionId, label: 'Sell' },
+    { id: 'turret:priority' as RadialActionId, label: 'Priority' },
+  ];
+
+  it('draws the outlines as one mesh once the wheel has opened, and one per wedge while it moves', () => {
+    const menu = createRadialMenu<RadialActionId>({
+      items: threeItems,
+      theme: BASTION_RADIAL_THEME,
+    });
+    const skin = skinRadialMenu(menu.root, [item('Upgrade\n100 CR', false)], atlas);
+    const contents = menu.root.getObjectByName('radial-menu-contents') as THREE.Group;
+    const outlines: THREE.Mesh[] = [];
+    contents.traverse((node) => {
+      if (node.name === 'radial-outline') outlines.push(node as THREE.Mesh);
+    });
+    const merged = contents.getObjectByName('radial-outline-settled') as THREE.Mesh;
+    expect(outlines).toHaveLength(4);
+    expect(merged).toBeDefined();
+
+    // Moving wedges carry their own outline.
+    expect(outlines.every((outline) => outline.visible)).toBe(true);
+    expect(merged.visible).toBe(false);
+
+    skin.setSettled(true);
+    expect(merged.visible).toBe(true);
+    expect(outlines.every((outline) => !outline.visible)).toBe(true);
+
+    skin.setSettled(false);
+    expect(merged.visible).toBe(false);
+    expect(outlines.every((outline) => outline.visible)).toBe(true);
+
+    // The same look: the toolkit's outline material, and every outline where its wedge ends up.
+    expect(merged.material).toBe(outlines[0]?.material);
+    const corner = new THREE.Vector3();
+    const settled = new THREE.Box3();
+    for (const outline of outlines) {
+      const wedge = outline.parent as THREE.Group;
+      const [x, y] = (wedge.userData.finalPosition as [number, number] | undefined) ?? [0, 0];
+      // The toolkit's open pose: at its final place, turned to its final angle, at full size.
+      wedge.position.set(x, y, 0);
+      wedge.rotation.set(
+        0,
+        0,
+        ((wedge.userData.finalAngle as number | undefined) ?? Math.PI / 2) - Math.PI / 2,
+      );
+      wedge.scale.setScalar(1);
+      wedge.updateMatrix();
+      // Every vertex of the outline, where the toolkit leaves its wedge.
+      const source = outline.geometry.getAttribute('position');
+      const index = outline.geometry.getIndex();
+      for (let i = 0; i < (index ? index.count : source.count); i += 1) {
+        const vertex = index ? index.getX(i) : i;
+        settled.expandByPoint(
+          corner.set(source.getX(vertex), source.getY(vertex), 0).applyMatrix4(wedge.matrix),
+        );
+      }
+    }
+    expect(merged.geometry.boundingBox?.min.x).toBeCloseTo(settled.min.x, 6);
+    expect(merged.geometry.boundingBox?.max.x).toBeCloseTo(settled.max.x, 6);
+    expect(merged.geometry.boundingBox?.min.y).toBeCloseTo(settled.min.y, 6);
+    expect(merged.geometry.boundingBox?.max.y).toBeCloseTo(settled.max.y, 6);
+    skin.dispose();
+    menu.dispose();
+  });
+});

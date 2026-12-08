@@ -26,6 +26,9 @@ interface TurretInspectorOptions {
   readonly onClose: () => void;
 }
 
+/** Straight pieces in one range ring. */
+export const RANGE_RING_SEGMENTS = 72;
+
 export interface TurretInspector {
   readonly xrRoot: THREE.Group;
   readonly rangeRoot: THREE.Group;
@@ -48,11 +51,24 @@ export function createTurretInspector(options: TurretInspectorOptions): TurretIn
 
   const rangeRoot = new THREE.Group();
   rangeRoot.name = 'turret-inspector-range';
-  const points = Array.from({ length: 72 }, (_, index) => {
-    const angle = (2 * Math.PI * index) / 72;
-    return new THREE.Vector3(Math.cos(angle), Math.sin(angle), 0);
-  });
-  const rangeGeometry = new THREE.BufferGeometry().setFromPoints(points);
+  // Three rings in one line object, so a selected turret's guide costs two draws, not seven.
+  // The ring lies in XY; a quarter turn about X stands it up in XZ, and one about Y puts it in YZ.
+  const ring = (turn: (x: number, y: number) => [number, number, number]): number[] => {
+    const segments: number[] = [];
+    for (let index = 0; index < RANGE_RING_SEGMENTS; index += 1) {
+      const from = (2 * Math.PI * index) / RANGE_RING_SEGMENTS;
+      const to = (2 * Math.PI * (index + 1)) / RANGE_RING_SEGMENTS;
+      segments.push(...turn(Math.cos(from), Math.sin(from)), ...turn(Math.cos(to), Math.sin(to)));
+    }
+    return segments;
+  };
+  const rangePositions = [
+    ...ring((x, y) => [x, y, 0]),
+    ...ring((x, y) => [x, 0, y]),
+    ...ring((x, y) => [0, y, -x]),
+  ];
+  const rangeGeometry = new THREE.BufferGeometry();
+  rangeGeometry.setAttribute('position', new THREE.Float32BufferAttribute(rangePositions, 3));
   const rangeMaterial = new THREE.LineBasicMaterial({
     color: RANGE_COLOR,
     transparent: true,
@@ -61,15 +77,9 @@ export function createTurretInspector(options: TurretInspectorOptions): TurretIn
     depthTest: false,
   });
   rangeMaterial.toneMapped = false;
-  const rangeBoundary = new THREE.Group();
+  const rangeBoundary = new THREE.LineSegments(rangeGeometry, rangeMaterial);
   rangeBoundary.name = 'turret-inspector-range-boundary';
-  for (let axis = 0; axis < 3; axis += 1) {
-    const line = new THREE.LineLoop(rangeGeometry, rangeMaterial);
-    line.raycast = () => undefined;
-    if (axis === 1) line.rotation.x = Math.PI / 2;
-    if (axis === 2) line.rotation.y = Math.PI / 2;
-    rangeBoundary.add(line);
-  }
+  rangeBoundary.raycast = () => undefined;
   // Spokes leave a readable in-room cue even when the true boundary is beyond a wall.
   // Their endpoints still use the actual range, so the guide never implies a shorter reach.
   const spokePositions: number[] = [];
@@ -96,12 +106,9 @@ export function createTurretInspector(options: TurretInspectorOptions): TurretIn
   const selectionMarker = new THREE.Group();
   selectionMarker.name = 'turret-inspector-selected-marker';
   selectionMarker.scale.setScalar(0.115);
-  for (const ring of rangeBoundary.children) {
-    const marker = new THREE.LineLoop(rangeGeometry, markerMaterial);
-    marker.quaternion.copy(ring.quaternion);
-    marker.raycast = () => undefined;
-    selectionMarker.add(marker);
-  }
+  const marker = new THREE.LineSegments(rangeGeometry, markerMaterial);
+  marker.raycast = () => undefined;
+  selectionMarker.add(marker);
   rangeRoot.add(rangeBoundary, spokes, selectionMarker);
 
   let mode: 'desktop' | 'xr' = 'desktop';

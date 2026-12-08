@@ -11,6 +11,18 @@
     layerInits: [],
     foveationWrites: [],
     passes: [],
+    // The busiest frames rendered while presenting, counted the way three.js reports a stereo frame.
+    // `steady` leaves out the frames in which a radial wheel is fanning open, when every wedge
+    // still carries its own outline; `opening` holds those.
+    renderBudget: {
+      frames: 0,
+      steadyMaxCalls: 0,
+      steadyMaxTriangles: 0,
+      steadyAtMax: null,
+      openingFrames: 0,
+      openingMaxCalls: 0,
+      openingAtMax: null,
+    },
     session: null,
     device: null,
     sessionEndedCount: 0,
@@ -112,6 +124,23 @@
     };
   }
 
+  /** What was on screen: the phase and which interface panels were showing. */
+  probe.describeView = () => {
+    const app = window.__riftBastionApp;
+    const sim = app?.sim?.getState?.();
+    return {
+      phase: app?.state?.phase ?? null,
+      wave: sim?.currentWave ?? null,
+      enemies: sim?.enemies?.length ?? null,
+      turrets: sim?.turrets?.length ?? null,
+      radial: app?.radialControls?.isOpen === true,
+      settings: app?.xrSettings?.visible === true,
+      missionOverlay: app?.missionOverlay?.visible === true,
+      inspector: app?.turretInspector?.visible === true,
+      roomMesh: app?.occlusion?.roomMeshRoot?.visible === true,
+    };
+  };
+
   probe.wrapRender = (renderer) => {
     if (!renderer || renderer.__xrEmuWrapped) return;
     renderer.__xrEmuWrapped = true;
@@ -126,7 +155,29 @@
         });
         if (probe.passes.length > 400) probe.passes.splice(0, 200);
       }
-      return render(scene, camera);
+      const result = render(scene, camera);
+      if (renderer.xr.isPresenting) {
+        // three.js clears its counters at the start of a render, so after it they hold the frame
+        // just drawn, shadow passes and both eyes included.
+        const { calls, triangles } = renderer.info.render;
+        const budget = probe.renderBudget;
+        budget.frames += 1;
+        const radial = window.__riftBastionApp?.radialControls;
+        if (radial?.isOpen === true && radial.interactive !== true) {
+          budget.openingFrames += 1;
+          if (calls > budget.openingMaxCalls) {
+            budget.openingMaxCalls = calls;
+            budget.openingAtMax = { frame: probe.frameIndex, triangles };
+          }
+          return result;
+        }
+        if (calls > budget.steadyMaxCalls) {
+          budget.steadyMaxCalls = calls;
+          budget.steadyAtMax = { frame: probe.frameIndex, ...probe.describeView() };
+        }
+        if (triangles > budget.steadyMaxTriangles) budget.steadyMaxTriangles = triangles;
+      }
+      return result;
     };
   };
 

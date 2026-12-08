@@ -1594,6 +1594,83 @@ try {
         cutoutChecks,
       };
     });
+    // The lights and the rift shader behind the look: procedural environment reflections, one
+    // shadow-casting key light, the transient light pool, and a parallax interior in every open
+    // portal that is cut into the depth and room-mesh masks.
+    const lightingRift = await page.evaluate(() => {
+      const app = window.__riftBastionApp;
+      const scene = app.shell.scene;
+      const renderer = app.shell.renderer;
+      const environment = scene.environment;
+      const keyLight = scene.getObjectByName('aaa-key-light');
+      const lightingGroup = scene.getObjectByName('rift-bastion-aaa-lighting');
+      const apertures = new Map(
+        app.occlusion.getPortals().map((aperture) => [aperture.id, aperture]),
+      );
+      return {
+        environmentIsTexture: environment?.isTexture === true,
+        environmentFromPmrem: environment?.isRenderTargetTexture === true,
+        environmentIntensity: scene.environmentIntensity,
+        keyCastsShadows: keyLight?.castShadow === true,
+        shadowMapSize: keyLight ? [keyLight.shadow.mapSize.x, keyLight.shadow.mapSize.y] : null,
+        shadowMapEnabled: renderer.shadowMap?.enabled === true,
+        shadowMapType: renderer.shadowMap?.type ?? null,
+        transientPointLights: lightingGroup
+          ? lightingGroup.children.filter((child) =>
+              child.name.startsWith('aaa-transient-point-light-'),
+            ).length
+          : -1,
+        portals: [...app.blockouts.portals].map(([id, blockout]) => {
+          const material = blockout.group.getObjectByName('portalInterior')?.material;
+          const uniforms = material?.uniforms ?? {};
+          const aperture = apertures.get(id);
+          const simPortal = app.sim.getState().portals.find((entry) => entry.id === id);
+          const iris = uniforms.uOpen?.value ?? null;
+          return {
+            id,
+            riftShader: material?.isShaderMaterial === true,
+            drivenUniforms: ['uTime', 'uOpen', 'uSurge', 'uVortexMap'].filter(
+              (name) => name in uniforms,
+            ).length,
+            parallax: material?.vertexShader?.includes('vLocalViewDir') === true,
+            depthIntegrated:
+              material?.customProgramCacheKey?.().includes('rb-depth-occ:portal-interior') === true,
+            // The iris opens through uOpen as the simulation opens the portal.
+            irisFollowsSim: simPortal ? (simPortal.isOpen ? iris >= 0.02 : iris < 0.02) : null,
+            vortexMap: uniforms.uHasVortexMap?.value ?? null,
+            elliptical: aperture
+              ? aperture.radiusX > 0 &&
+                aperture.radiusY > 0 &&
+                aperture.radiusX !== aperture.radiusY
+              : null,
+          };
+        }),
+      };
+    });
+    record(
+      'xr-lighting-and-rift-shader',
+      lightingRift.environmentIsTexture &&
+        lightingRift.environmentFromPmrem &&
+        lightingRift.environmentIntensity > 0 &&
+        lightingRift.keyCastsShadows &&
+        lightingRift.shadowMapSize?.[0] === 1024 &&
+        lightingRift.shadowMapSize?.[1] === 1024 &&
+        lightingRift.shadowMapEnabled &&
+        // PCFShadowMap, as the plan asks.
+        lightingRift.shadowMapType === 1 &&
+        lightingRift.transientPointLights === 2 &&
+        lightingRift.portals.length >= 2 &&
+        lightingRift.portals.every(
+          (portal) =>
+            portal.riftShader &&
+            portal.drivenUniforms === 4 &&
+            portal.parallax &&
+            portal.depthIntegrated &&
+            portal.irisFollowsSim === true &&
+            portal.elliptical === true,
+        ),
+      lightingRift,
+    );
     await snap(page, '09-xr-occlusion-room-mesh.jpg');
     record(
       'xr-occlusion-room-mesh-cutouts',
@@ -1994,7 +2071,7 @@ try {
           ),
           wireframeMarker: range
             .getObjectByName('turret-inspector-selected-marker')
-            ?.children.every((marker) => marker.isLineLoop),
+            ?.children.every((marker) => marker.isLineSegments),
           rangeVisible: range.visible,
           renderedRange: boundary?.scale.x,
           expectedRange: selected.stats.rangeM,

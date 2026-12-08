@@ -92,8 +92,12 @@ export function skinRadialMenu(
     if (outline) {
       outline.position.z = 0.001;
       outline.renderOrder = 1;
-      (outline as THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>).material.depthTest =
-        false;
+      const outlineMaterial = (outline as THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>)
+        .material;
+      outlineMaterial.depthTest = false;
+      // A flat double-sided transparent mesh draws once per side unless told otherwise, and an
+      // open wheel has six of them.
+      outlineMaterial.forceSinglePass = true;
     }
     fills.push(fill.material);
     fill.material.map = grain;
@@ -183,6 +187,55 @@ export function skinRadialMenu(
       wedge.icon = iconName;
     });
   }
+  // Once the wheel has opened its wedges stand still, and they hold still while it closes, so
+  // the outline that followed each wedge can be one mesh there: a draw per wedge becomes one for
+  // the wheel. While the wedges travel, each keeps its own.
+  const movingOutlines: THREE.Mesh[] = [];
+  const settledPositions: number[] = [];
+  let outlineMaterial: THREE.MeshBasicMaterial | null = null;
+  contents?.traverse((node) => {
+    if (node.name !== 'radial-outline' || !(node instanceof THREE.Mesh)) return;
+    const outline = node as THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
+    movingOutlines.push(outline);
+    outlineMaterial ??= outline.material;
+    // Where the toolkit leaves the wedge once it has opened. The Cancel disc stays at the centre.
+    const wedge = outline.parent as THREE.Group;
+    const turn = ((wedge.userData.finalAngle as number | undefined) ?? Math.PI / 2) - Math.PI / 2;
+    const [offsetX, offsetY] = (wedge.userData.finalPosition as [number, number] | undefined) ?? [
+      0, 0,
+    ];
+    const cos = Math.cos(turn);
+    const sin = Math.sin(turn);
+    const source = outline.geometry.getAttribute('position');
+    const index = outline.geometry.getIndex();
+    const count = index ? index.count : source.count;
+    for (let i = 0; i < count; i += 1) {
+      const vertex = index ? index.getX(i) : i;
+      const x = source.getX(vertex);
+      const y = source.getY(vertex);
+      settledPositions.push(offsetX + x * cos - y * sin, offsetY + x * sin + y * cos, 0);
+    }
+  });
+  const settledOutline =
+    movingOutlines.length > 0 && outlineMaterial
+      ? new THREE.Mesh(new THREE.BufferGeometry(), outlineMaterial)
+      : null;
+  let outlineSettled = false;
+  if (settledOutline) {
+    settledOutline.geometry.setAttribute(
+      'position',
+      new THREE.Float32BufferAttribute(settledPositions, 3),
+    );
+    settledOutline.geometry.computeBoundingBox();
+    geometries.push(settledOutline.geometry);
+    settledOutline.name = 'radial-outline-settled';
+    settledOutline.position.z = 0.001;
+    settledOutline.renderOrder = 1;
+    settledOutline.raycast = noHit;
+    settledOutline.visible = false;
+    contents?.add(settledOutline);
+  }
+
   function updateItems(nextItems: readonly RadialItemDescriptor[]): void {
     for (const item of nextItems) {
       const wedge = wedges.get(item.id);
@@ -227,6 +280,13 @@ export function skinRadialMenu(
       if (settled) return;
       settled = true;
       for (const fill of fills) fill.opacity = 1;
+    },
+    /** True while its wedges hold still; false while they travel. */
+    setSettled(open: boolean) {
+      if (open === outlineSettled || !settledOutline) return;
+      outlineSettled = open;
+      settledOutline.visible = open;
+      for (const outline of movingOutlines) outline.visible = !open;
     },
     applyDisabled() {
       for (const wedge of wedges.values()) {

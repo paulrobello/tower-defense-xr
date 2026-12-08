@@ -58,7 +58,7 @@ import { createDesktopControls } from '../src/desktop/controls.ts';
 import { createVirtualRoomModel } from '../src/mr/virtual-room.ts';
 import { createCombatSimulation } from '../src/sim/engine.ts';
 import { createTacticalHud } from '../src/ui/tactical-hud.ts';
-import { createTurretInspector } from '../src/ui/turret-inspector.ts';
+import { createTurretInspector, RANGE_RING_SEGMENTS } from '../src/ui/turret-inspector.ts';
 import { createCalibrationController, type HeadsetPose } from '../src/xr/calibration.ts';
 import { createTurretPlacementController } from '../src/xr/placement.ts';
 import {
@@ -626,6 +626,55 @@ describe('XR Radial Controls (Build Wheel, Turret Command Wheel, Grip Suppressio
     expect(released).toEqual([]);
     radial.dispose();
     expect(released).toHaveLength(materials.size);
+  });
+
+  it('draws one outline for the whole wheel once its wedges land, and one per wedge while they travel', () => {
+    const scene = new THREE.Scene();
+    const radial = createXrRadialControls({
+      scene,
+      actionBus: createActionBus(),
+      getBuildState: () => ({ credits: 320, activeTurretCount: 0, canLaunchWave: true }),
+      getAimedTurret: () => null,
+    });
+    const right = createFakeController({
+      handedness: 'right',
+      position: new THREE.Vector3(0.25, 1.2, -0.2),
+    });
+    const outlineState = (): { moving: number; settled: boolean } => {
+      const contents = scene.getObjectByName('radial-menu-contents');
+      let moving = 0;
+      let settled = false;
+      contents?.traverse((node) => {
+        if (node.name === 'radial-outline' && node.visible) moving += 1;
+        if (node.name === 'radial-outline-settled') settled = node.visible;
+      });
+      return { moving, settled };
+    };
+    const step = (stickClick: boolean): void => {
+      right.setState({ stickClick });
+      t += 16;
+      const xr = createFakeXrFrame([right]);
+      radial.update(xr.frame, xr.referenceSpace, t);
+    };
+    let t = 1000;
+    step(false);
+
+    step(true);
+    // The opening animation runs with an outline on every wedge.
+    expect(outlineState()).toEqual({ moving: 6, settled: false });
+    t = settleRadialAnimation(radial, [right], t);
+    expect(radial.interactive).toBe(true);
+    expect(outlineState()).toEqual({ moving: 0, settled: true });
+
+    // Another click closes it. The wedges hold still while it closes, so the outline stays one mesh.
+    step(false);
+    step(true);
+    expect(radial.isOpen).toBe(false);
+    step(false);
+    expect(radial.isOpen).toBe(false);
+    expect(outlineState()).toEqual({ moving: 0, settled: true });
+    t = settleRadialAnimation(radial, [right], t, 3, 100);
+    radial.dispose();
   });
 
   it('gives a wedge its enabled fill colour back when a later opening can afford it', () => {
@@ -1527,8 +1576,15 @@ describe('Turret inspector readouts', () => {
     expect(inspector.desktopElement.hidden).toBe(true);
     expect(inspector.xrRoot.visible).toBe(true);
     expect(inspector.xrRoot.getObjectByName('turret-inspector-telemetry')).toBeDefined();
+    // Three rings in one line object each: a selected turret's guide costs two draws, not seven.
     const marker = inspector.rangeRoot.getObjectByName('turret-inspector-selected-marker');
-    expect(marker?.children.every((line) => line instanceof THREE.LineLoop)).toBe(true);
+    expect(marker?.children).toHaveLength(1);
+    expect(marker?.children[0]).toBeInstanceOf(THREE.LineSegments);
+    const boundary = inspector.rangeRoot.getObjectByName(
+      'turret-inspector-range-boundary',
+    ) as THREE.LineSegments;
+    expect(boundary).toBeInstanceOf(THREE.LineSegments);
+    expect(boundary.geometry.getAttribute('position').count).toBe(RANGE_RING_SEGMENTS * 2 * 3);
     expect(inspector.panel.activate('sell')).toBe(true);
     expect(onSell).toHaveBeenCalledWith(turret);
     inspector.setTurret(null);

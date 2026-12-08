@@ -4,7 +4,8 @@
  * Provides:
  * - Procedural PMREM IBL reflections (RoomEnvironment tuned for brushed titanium & matte ceramic
  *   in both Desktop and XR passthrough without heavy HDR downloads).
- * - Tuned 1024×1024 PCFSoftShadowMap key light, cool tactical hemisphere fill, cyan rim light,
+ * - Tuned 1024×1024 PCF key light shadow (the filter type is the renderer's), cool tactical
+ *   hemisphere fill, cyan rim light,
  *   and Core Bastion ambient point glow.
  * - Pre-allocated pool of `<= 2` transient dynamic `PointLight` instances for Plasma Mortar
  *   explosions, Rail Sniper impacts, Disruptor EMP surges, and Apex Broodlord Phase-2 shifts
