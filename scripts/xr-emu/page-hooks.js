@@ -53,6 +53,13 @@
       entry.ended = true;
       probe.sessionEndedCount += 1;
     });
+    // Count XR frames, so a walk can attribute GPU uploads to the frame that made them.
+    const requestAnimationFrame = session.requestAnimationFrame.bind(session);
+    session.requestAnimationFrame = (callback) =>
+      requestAnimationFrame((time, frame) => {
+        probe.frameIndex += 1;
+        callback(time, frame);
+      });
     return session;
   };
 
@@ -134,6 +141,227 @@
       scene,
       hudRoot,
       app: window.__riftBastionApp ?? null,
+    };
+  };
+
+  /**
+   * GPU upload log. After startUploadLog() every call that allocates storage or moves data on the
+   * renderer's WebGL context is recorded against probe.frameIndex and the game phase, as one of:
+   *   first   storage a texture or buffer receives for the first time
+   *   realloc storage handed to a texture or buffer that already had some, a resize
+   *   update  data written into storage that already exists
+   * `first` and `realloc` together are the storage uploads that stall a frame. Set
+   * probe.uploadCallers before starting to record the JS call sites of those.
+   */
+  const UPLOAD_ALLOCATIONS = [
+    'bufferData',
+    'texImage2D',
+    'texImage3D',
+    'compressedTexImage2D',
+    'compressedTexImage3D',
+    'texStorage2D',
+    'texStorage3D',
+  ];
+  const UPLOAD_SUB_IMAGES = ['compressedTexSubImage2D', 'compressedTexSubImage3D'];
+  const boundTextures = new Map();
+  const boundBuffers = new Map();
+  const textureFirstFrame = new WeakMap();
+  const buffersWithData = new WeakSet();
+  probe.frameIndex = 0;
+  probe.uploadCallers = false;
+  probe.startUploadLog = () => {
+    const renderer = probe.renderers[0] ?? window.__riftBastionApp?.shell?.renderer ?? null;
+    const gl = renderer?.getContext?.() ?? null;
+    if (!gl || gl.__uploadLogged) return Boolean(gl);
+    gl.__uploadLogged = true;
+    // A draw call is what makes three.js upload an object's buffers and sample its textures, so
+    // the object being drawn names the owner of each storage upload.
+    const renderBufferDirect = renderer.renderBufferDirect;
+    renderer.renderBufferDirect = function (...args) {
+      const names = [];
+      for (let node = args[4]; node && names.length < 3; node = node.parent) {
+        names.push(`${node.type}${node.name ? `:${node.name}` : ''}`);
+      }
+      probe.uploadOwner = names.join(' < ');
+      // three.js uploads an object's attributes when it is first projected for a render, just
+      // before its first draw, so the objects first drawn in a frame are the ones it uploaded.
+      if (!probe.drawnObjects.has(args[4])) {
+        probe.drawnObjects.add(args[4]);
+        probe.firstDraws.push({
+          frame: probe.frameIndex,
+          owner: probe.uploadOwner,
+          attributes: Object.keys(args[2].attributes).length + (args[2].index ? 1 : 0),
+        });
+      }
+      try {
+        return renderBufferDirect.apply(this, args);
+      } finally {
+        probe.uploadOwner = '';
+      }
+    };
+    probe.drawnObjects = new WeakSet();
+    probe.firstDraws = [];
+    probe.uploadLog = [];
+    const wrap = (name, before) => {
+      const original = gl[name];
+      if (typeof original !== 'function') return;
+      gl[name] = function (...args) {
+        before(args);
+        return original.apply(this, args);
+      };
+    };
+    wrap('bindTexture', ([target, texture]) => boundTextures.set(target, texture));
+    wrap('bindBuffer', ([target, buffer]) => boundBuffers.set(target, buffer));
+    const bytesOf = (name, args) => {
+      for (let i = args.length - 1; i >= 1; i -= 1) {
+        const value = args[i];
+        if (value && typeof value === 'object' && Number.isFinite(value.byteLength)) {
+          return value.byteLength;
+        }
+      }
+      // bufferData(target, size, usage) names its size instead of passing data.
+      return name === 'bufferData' && typeof args[1] === 'number' ? args[1] : null;
+    };
+    for (const name of [
+      ...UPLOAD_ALLOCATIONS,
+      ...UPLOAD_SUB_IMAGES,
+      'bufferSubData',
+      'texSubImage2D',
+      'texSubImage3D',
+    ]) {
+      wrap(name, (args) => {
+        if (probe.uploadLog.length >= 40000) return;
+        const target = args[0];
+        let kind = 'update';
+        let object = null;
+        if (name === 'bufferData') {
+          object = boundBuffers.get(target);
+          kind = object && buffersWithData.has(object) ? 'realloc' : 'first';
+          if (object) buffersWithData.add(object);
+        } else if (UPLOAD_ALLOCATIONS.includes(name)) {
+          object = boundTextures.get(target);
+          kind = object && textureFirstFrame.has(object) ? 'realloc' : 'first';
+          if (object) textureFirstFrame.set(object, probe.frameIndex);
+        } else if (UPLOAD_SUB_IMAGES.includes(name)) {
+          object = boundTextures.get(target);
+          // A compressed texture arrives level by level into storage allocated this same frame.
+          kind = object && textureFirstFrame.get(object) !== probe.frameIndex ? 'update' : 'first';
+        }
+        let caller = probe.uploadOwner;
+        if (kind !== 'update' && probe.uploadCallers && !caller) {
+          caller = new Error().stack
+            .split('\n')
+            .slice(3, 6)
+            .map((line) =>
+              line
+                .trim()
+                .replace(/^at /, '')
+                .replace(/\(?https?:\/\/[^ )]*\//, '('),
+            )
+            .join(' < ');
+        }
+        probe.uploadLog.push({
+          frame: probe.frameIndex,
+          kind,
+          name,
+          bytes: bytesOf(name, args),
+          phase: window.__riftBastionApp?.state?.phase ?? null,
+          caller,
+        });
+      });
+    }
+  };
+
+  /** Per-frame upload counts from `fromFrame` on: the peaks, and what called them. */
+  probe.uploadSummary = (fromFrame = 0, peakCount = 6) => {
+    const frames = new Map();
+    for (const entry of probe.uploadLog ?? []) {
+      if (entry.frame < fromFrame) continue;
+      const row = frames.get(entry.frame) ?? {
+        frame: entry.frame,
+        phase: entry.phase,
+        first: 0,
+        realloc: 0,
+        update: 0,
+        bytes: 0,
+        storageBytes: 0,
+        callers: {},
+      };
+      row[entry.kind] += 1;
+      row.bytes += entry.bytes ?? 0;
+      if (entry.kind !== 'update') row.storageBytes += entry.bytes ?? 0;
+      if (entry.kind !== 'update' && entry.caller) {
+        row.callers[entry.caller] = (row.callers[entry.caller] ?? 0) + 1;
+      }
+      frames.set(entry.frame, row);
+    }
+    const rows = [...frames.values()];
+    const storage = (row) => row.first + row.realloc;
+    const peaked = [...rows].sort((a, b) => storage(b) - storage(a)).slice(0, peakCount);
+    let largest = null;
+    for (const entry of probe.uploadLog ?? []) {
+      if (entry.frame < fromFrame || entry.kind === 'update') continue;
+      if (!largest || (entry.bytes ?? 0) > largest.bytes) {
+        largest = { frame: entry.frame, name: entry.name, bytes: entry.bytes ?? 0 };
+      }
+    }
+    // A texture allocated from its dimensions passes no data, so its size is not in the log.
+    const unsized = (probe.uploadLog ?? []).filter(
+      (entry) => entry.frame >= fromFrame && entry.kind !== 'update' && entry.bytes === null,
+    ).length;
+    const firstDraws = new Map();
+    for (const draw of probe.firstDraws) {
+      const drawn = firstDraws.get(draw.frame) ?? [];
+      drawn.push(`${draw.owner} (${draw.attributes})`);
+      firstDraws.set(draw.frame, drawn);
+    }
+    const totals = { first: 0, realloc: 0, update: 0, bytes: 0, storageBytes: 0 };
+    const owners = new Map();
+    for (const row of rows) {
+      totals.first += row.first;
+      totals.realloc += row.realloc;
+      totals.update += row.update;
+      totals.bytes += row.bytes;
+      totals.storageBytes += row.storageBytes;
+      for (const [caller, count] of Object.entries(row.callers)) {
+        owners.set(caller, (owners.get(caller) ?? 0) + count);
+      }
+    }
+    return {
+      fromFrame,
+      frames: probe.frameIndex - fromFrame,
+      totals,
+      maxStorage: storage(peaked[0] ?? { first: 0, realloc: 0 }),
+      maxUpdate: rows.reduce((most, row) => Math.max(most, row.update), 0),
+      maxStorageBytes: Math.max(0, ...rows.map((row) => row.storageBytes)),
+      largest,
+      unsized,
+      owners: [...owners]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, peakCount * 2)
+        .map(([caller, count]) => `${count}x ${caller}`),
+      peaks: peaked.map((row) => ({
+        frame: row.frame,
+        phase: row.phase,
+        storage: storage(row),
+        first: row.first,
+        realloc: row.realloc,
+        update: row.update,
+        bytes: row.bytes,
+        storageBytes: row.storageBytes,
+        callers: Object.entries(row.callers)
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 4)
+          .map(([caller, count]) => `${count}x ${caller}`),
+        firstDraws: (firstDraws.get(row.frame) ?? []).slice(0, 12),
+        uploads: (probe.uploadLog ?? [])
+          .filter((entry) => entry.frame === row.frame && entry.kind !== 'update')
+          .map(
+            (entry) =>
+              `${entry.name}:${entry.bytes ?? '?'}${entry.caller ? ` @${entry.caller}` : ''}`,
+          )
+          .slice(0, peakCount * 10),
+      })),
     };
   };
 

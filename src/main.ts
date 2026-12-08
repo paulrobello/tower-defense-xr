@@ -68,6 +68,7 @@ import { createTacticalAtlas } from './ui/tactical-atlas.ts';
 import { createTacticalHud, type TacticalHud } from './ui/tactical-hud.ts';
 import { createThreatChevrons, type ThreatChevrons } from './ui/threat-chevrons.ts';
 import { createTurretInspector, type TurretInspector } from './ui/turret-inspector.ts';
+import { stageHiddenParts } from './ui/veil-staging.ts';
 import { createVersionWatcher, type VersionWatcher } from './ui/version-check.ts';
 import { createVersionNotice, type VersionNotice } from './ui/version-notice.ts';
 import {
@@ -690,6 +691,20 @@ export function mountApp(container: HTMLElement): AppRuntime {
     settings: xrSettings,
     resultStillApplies: () => state.phase === 'victory' || state.phase === 'defeat',
   });
+
+  // These wait hidden for the first time the player opens them. Drawn once behind the load veil,
+  // their buffers and textures exist before launch instead of uploading in that first frame.
+  shaderStagers.push(() =>
+    stageHiddenParts(shell.xrOverlayRoot, [
+      tacticalHud.xrRoot,
+      xrSettings.root,
+      missionOverlay.xrRoot,
+      turretInspector.xrRoot,
+      perfHud.xrRoot,
+      threatChevrons.xrRoot,
+    ]),
+  );
+  shaderStagers.push(() => stageHiddenParts(shell.scene, [calibrationPreview.group]));
 
   const desktopControls = createDesktopControls({
     actionBus: bus,

@@ -63,6 +63,7 @@ import type { ActionBus } from '../core/action-bus.ts';
 import type { GamePhase } from '../core/state.ts';
 import { configureFonts } from '../ui/fonts.ts';
 import { createTacticalAtlas, type TacticalAtlasResource } from '../ui/tactical-atlas.ts';
+import { waitForLabels } from '../ui/veil-staging.ts';
 import {
   type PlacedTurretRecord,
   type StagedShaders,
@@ -745,18 +746,8 @@ export function createXrRadialControls(options: XrRadialControlsOptions): XrRadi
       stagedMenu.root.visible = true;
     }
     return {
-      async settle() {
-        // Label text is shaped after it is first drawn, so wait for it while the wheels are up.
-        const pending: Promise<void>[] = [];
-        for (const { menu: stagedMenu } of staged) {
-          stagedMenu.root.traverse((node) => {
-            if (node.userData.labelSyncPromise instanceof Promise) {
-              pending.push(node.userData.labelSyncPromise as Promise<void>);
-            }
-          });
-        }
-        await Promise.all(pending);
-      },
+      // Label text is shaped after it is first drawn, so wait for it while the wheels are up.
+      settle: () => waitForLabels(staged.map(({ menu: stagedMenu }) => stagedMenu.root)),
       unstage() {
         for (const { menu: stagedMenu } of staged) {
           stagedMenu.root.visible = false;

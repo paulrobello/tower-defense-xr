@@ -208,6 +208,11 @@ try {
   const programKeysAtLaunch = await page.evaluate(() =>
     window.__riftBastionApp.shell.renderer.info.programs.map((program) => program.cacheKey),
   );
+  // From here on, every GPU storage upload is one the load veil could have made instead.
+  await page.evaluate(() => {
+    window.__xrEmu.uploadCallers = true;
+    window.__xrEmu.startUploadLog();
+  });
 
   // =========================================================================
   // 1. Enter `immersive-ar` at seated 1.2 m (`front-180` Play Arc), Lock Core,
@@ -931,6 +936,13 @@ try {
 
   // Nothing may link a shader after launch. A program linked in play hitches the frame it links in,
   // so this covers session entry, both wheels, both waves, the result panel and Settings.
+  const uploadsAfterLaunch = await page.evaluate(() => window.__xrEmu.uploadSummary());
+  // The veil draws every panel and model once, so nothing first uploads when it is shown. What
+  // stays is text: the text library sizes a label's buffers to its glyph count, so text that
+  // changes length in play uploads three small buffers in that frame. The budget sits well above
+  // that and below the smallest panel before it was staged, which cost 36 uploads in one frame.
+  record('xr-uploads-after-launch', uploadsAfterLaunch.maxStorage <= 32, uploadsAfterLaunch);
+
   const programsLinkedAfterLaunch = await page.evaluate((launchKeys) => {
     const known = new Set(launchKeys);
     return window.__riftBastionApp.shell.renderer.info.programs
