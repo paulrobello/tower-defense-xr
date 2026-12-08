@@ -7,6 +7,7 @@ import {
   createOcclusionController,
   createPortalApertureMaskMesh,
   cutPortalApertures,
+  DEFAULT_APERTURE_SEGMENTS,
   evaluateDepthOcclusionSample,
   type OcclusionState,
   type OcclusionSurface,
@@ -23,6 +24,7 @@ import {
   SHADOW_CATCHER_RENDER_ORDER,
   type ShadowCatcherSurface,
 } from '../src/mr/shadow-catchers.ts';
+import { gridPatch } from './room-mesh-fixtures.ts';
 
 function makeWallPlaneSurface(
   id: string,
@@ -1296,5 +1298,326 @@ describe('MR Occlusion — elliptical cutouts, FrontSide polygonOffset, and per-
     binding.dispose();
     mat.dispose();
     controller.dispose();
+  });
+});
+
+describe('MR Occlusion — room revisions that only move a surface', () => {
+  function gridWall(revision: number, at: THREE.Vector3, cells = 12): OcclusionSurface {
+    // Standing in XY, so a pose is a rigid move of the same vertices.
+    const { vertices, indices } = gridPatch(cells + 1, 9, 2.4, 1.6, 0, true);
+    const worldMatrix = new THREE.Matrix4().makeTranslation(at.x, at.y, at.z);
+    const bounds = new THREE.Box3(new THREE.Vector3(0, 0, 0), new THREE.Vector3(2.4, 1.6, 0));
+    bounds.applyMatrix4(worldMatrix);
+    return {
+      id: 'mesh-1',
+      kind: 'wall',
+      source: 'mesh',
+      revision,
+      worldMatrix,
+      vertices,
+      indices,
+      bounds,
+    };
+  }
+
+  /** The same surface at another pose, as a pose-only revision reaches the controller. */
+  function atPose(
+    surface: OcclusionSurface,
+    revision: number,
+    worldMatrix: THREE.Matrix4,
+  ): OcclusionSurface {
+    return {
+      ...surface,
+      revision,
+      worldMatrix,
+      bounds: surface.bounds?.clone().applyMatrix4(worldMatrix),
+    };
+  }
+
+  /** Every vertex of an occluder in world space, as the renderer would draw it. */
+  function worldVertices(mesh: THREE.Mesh): Float32Array {
+    mesh.updateWorldMatrix(true, false);
+    const position = mesh.geometry.getAttribute('position');
+    const out = new Float32Array(position.count * 3);
+    const corner = new THREE.Vector3();
+    for (let i = 0; i < position.count; i += 1) {
+      corner.fromBufferAttribute(position, i).applyMatrix4(mesh.matrixWorld);
+      out.set([corner.x, corner.y, corner.z], i * 3);
+    }
+    return out;
+  }
+
+  function expectSamePoints(actual: Float32Array, expected: Float32Array): void {
+    expect(actual.length).toBe(expected.length);
+    let worst = 0;
+    for (let i = 0; i < actual.length; i += 1)
+      worst = Math.max(worst, Math.abs(actual[i] - expected[i]));
+    expect(worst).toBeLessThan(1e-5);
+  }
+
+  /** Total area of a geometry that holds world-space triangles. */
+  function surfaceArea(geometry: THREE.BufferGeometry): number {
+    const position = geometry.getAttribute('position');
+    const a = new THREE.Vector3();
+    const b = new THREE.Vector3();
+    const c = new THREE.Vector3();
+    let area = 0;
+    for (let i = 0; i < position.count; i += 3) {
+      a.fromBufferAttribute(position, i);
+      b.fromBufferAttribute(position, i + 1);
+      c.fromBufferAttribute(position, i + 2);
+      area += b.clone().sub(a).cross(c.clone().sub(a)).length() / 2;
+    }
+    return area;
+  }
+
+  const home = new THREE.Vector3(0, 0, -2);
+  const moved = new THREE.Matrix4()
+    .makeTranslation(0.02, -0.01, -1.98)
+    .multiply(new THREE.Matrix4().makeRotationY(0.01));
+
+  it('moves an occluder instead of rebuilding it when its mesh only changed pose', () => {
+    const controller = createOcclusionController({ initialMode: 'room-mesh' });
+    const seen = gridWall(1, home);
+    controller.syncRoomSurfaces([seen]);
+    const mesh = controller.getOccluderMesh('mesh-1') as THREE.Mesh;
+    const baked = mesh.geometry;
+
+    const atNewPose = atPose(seen, 2, moved);
+    controller.syncRoomSurfaces([atNewPose]);
+
+    // Same geometry object, and it draws where a rebuild from the moved mesh would.
+    expect(mesh.geometry).toBe(baked);
+    expectSamePoints(
+      worldVertices(mesh),
+      worldVertices(new THREE.Mesh(cutPortalApertures(atNewPose, []).geometry)),
+    );
+
+    // New vertex data is a real change, so the occluder is built again at its own pose.
+    const { vertices, indices } = gridPatch(13, 9, 2.4, 1.6, 0.004, true);
+    const rescan: OcclusionSurface = { ...atNewPose, revision: 3, vertices, indices };
+    controller.syncRoomSurfaces([rescan]);
+    expect(mesh.geometry).not.toBe(baked);
+    expectSamePoints(
+      worldVertices(mesh),
+      worldVertices(new THREE.Mesh(cutPortalApertures(rescan, []).geometry)),
+    );
+    controller.dispose();
+  });
+
+  it('cuts a mesh that hosts a portal again when its pose moves', () => {
+    const controller = createOcclusionController({ initialMode: 'room-mesh' });
+    controller.setPortals([
+      {
+        id: 'p1',
+        center: new THREE.Vector3(1.2, 0.8, -2),
+        normal: new THREE.Vector3(0, 0, 1),
+        radius: 0.3,
+      },
+    ]);
+    controller.syncRoomSurfaces([gridWall(1, home)]);
+    const mesh = controller.getOccluderMesh('mesh-1') as THREE.Mesh;
+    const cut = mesh.geometry;
+    // Less wall than before: the aperture is out of it.
+    expect(surfaceArea(cut)).toBeLessThan(2.4 * 1.6 - 0.5 * Math.PI * 0.3 ** 2);
+
+    const hostAtNewPose = atPose(gridWall(2, home), 2, moved);
+    controller.syncRoomSurfaces([hostAtNewPose]);
+    // The hole belongs to the portal, not to the mesh, so the cut is made again from the new pose.
+    expect(mesh.geometry).not.toBe(cut);
+    expectSamePoints(
+      worldVertices(mesh),
+      worldVertices(
+        new THREE.Mesh(cutPortalApertures(hostAtNewPose, controller.getPortals()).geometry),
+      ),
+    );
+    controller.dispose();
+  });
+
+  it('moves a mesh that stays clear of every portal, and builds it again once a portal is near', () => {
+    const controller = createOcclusionController({ initialMode: 'room-mesh' });
+    // A portal on a wall three metres behind this one.
+    const elsewhere = {
+      id: 'p1',
+      center: new THREE.Vector3(1.2, 0.8, 1),
+      normal: new THREE.Vector3(0, 0, 1),
+      radius: 0.3,
+    };
+    controller.setPortals([elsewhere]);
+    const seen = gridWall(1, home);
+    controller.syncRoomSurfaces([seen]);
+    const mesh = controller.getOccluderMesh('mesh-1') as THREE.Mesh;
+    const baked = mesh.geometry;
+
+    const atNewPose = atPose(seen, 2, moved);
+    controller.syncRoomSurfaces([atNewPose]);
+    expect(mesh.geometry).toBe(baked);
+    expectSamePoints(
+      worldVertices(mesh),
+      worldVertices(
+        new THREE.Mesh(cutPortalApertures(atNewPose, controller.getPortals()).geometry),
+      ),
+    );
+
+    // A portal that reaches the mesh's box may cut it, so the occluder is built again at its pose.
+    controller.setPortals([{ ...elsewhere, center: new THREE.Vector3(1.2, 0.8, -2) }]);
+    expect(mesh.geometry).not.toBe(baked);
+    expectSamePoints(
+      worldVertices(mesh),
+      worldVertices(
+        new THREE.Mesh(cutPortalApertures(atNewPose, controller.getPortals()).geometry),
+      ),
+    );
+    controller.dispose();
+  });
+
+  it('cuts two apertures out of an offset host, aligns it and leaves the rest of it whole', () => {
+    // A noisy wall a centimetre behind the portal plane, all of it within the co-location tolerance.
+    const { vertices, indices } = gridPatch(61, 41, 2.4, 1.6, 0.004, true);
+    const surface: OcclusionSurface = {
+      id: 'mesh-1',
+      kind: 'wall',
+      source: 'mesh',
+      revision: 1,
+      worldMatrix: new THREE.Matrix4().makeTranslation(0, 0, -2.01),
+      vertices,
+      indices,
+    };
+    const portals = [
+      {
+        id: 'p1',
+        center: new THREE.Vector3(0.7, 0.8, -2),
+        normal: new THREE.Vector3(0, 0, 1),
+        radius: 0.25,
+      },
+      {
+        id: 'p2',
+        center: new THREE.Vector3(1.7, 0.8, -2),
+        normal: new THREE.Vector3(0, 0, 1),
+        radius: 0.25,
+      },
+    ];
+    const input = cutPortalApertures(surface, []).geometry.getAttribute('position');
+    const cut = cutPortalApertures(surface, portals);
+    const output = cut.geometry.getAttribute('position');
+    expect(cut.cutPortalIds).toEqual(['p1', 'p2']);
+    expect(cut.alignedToPortalPlane).toBe(true);
+
+    // Clear of both apertures: every corner farther than three cell diagonals from both radii. No
+    // cut piece reaches that far, so a triangle out there is whole, and as many come out as go in.
+    const cell = 3 * Math.hypot(2.4 / 60, 1.6 / 40);
+    const clearOfBoth = (x: number, y: number): boolean =>
+      portals.every(
+        (portal) => Math.hypot(x - portal.center.x, y - portal.center.y) > portal.radius + cell,
+      );
+    const farTriangles = (position: ReturnType<THREE.BufferGeometry['getAttribute']>): number => {
+      let count = 0;
+      for (let i = 0; i < position.count; i += 3) {
+        if (
+          clearOfBoth(position.getX(i), position.getY(i)) &&
+          clearOfBoth(position.getX(i + 1), position.getY(i + 1)) &&
+          clearOfBoth(position.getX(i + 2), position.getY(i + 2))
+        )
+          count += 1;
+      }
+      return count;
+    };
+    expect(farTriangles(output)).toBe(farTriangles(input));
+
+    // The whole host now lies on the exact portal plane, less the two apertures.
+    const a = new THREE.Vector3();
+    const b = new THREE.Vector3();
+    const c = new THREE.Vector3();
+    let area = 0;
+    for (let i = 0; i < output.count; i += 3) {
+      a.fromBufferAttribute(output, i);
+      b.fromBufferAttribute(output, i + 1);
+      c.fromBufferAttribute(output, i + 2);
+      expect(Math.abs(a.z + 2)).toBeLessThan(1e-9);
+      expect(Math.abs(b.z + 2)).toBeLessThan(1e-9);
+      expect(Math.abs(c.z + 2)).toBeLessThan(1e-9);
+      area += b.clone().sub(a).cross(c.clone().sub(a)).length() / 2;
+    }
+    const aperture =
+      DEFAULT_APERTURE_SEGMENTS * 0.25 ** 2 * Math.tan(Math.PI / DEFAULT_APERTURE_SEGMENTS);
+    expect(Math.abs(area - (2.4 * 1.6 - 2 * aperture))).toBeLessThan(1e-5);
+  });
+
+  it('flattens triangles that cannot reach the aperture without clipping them', () => {
+    // One centimetre behind the portal plane, inside the co-location tolerance.
+    const surface = gridWall(1, new THREE.Vector3(0, 0, -2.01), 40);
+    const portal = {
+      id: 'p1',
+      center: new THREE.Vector3(1.2, 0.8, -2),
+      normal: new THREE.Vector3(0, 0, 1),
+      radius: 0.2,
+    };
+    const input = cutPortalApertures(surface, []).geometry.getAttribute('position');
+    const cut = cutPortalApertures(surface, [portal]);
+    const output = cut.geometry.getAttribute('position');
+    const longestEdge = Math.hypot(2.4 / 40, 1.6 / 8);
+    const inPlane = new THREE.Vector2();
+
+    // Input triangles with every corner beyond the aperture's reach must come through whole.
+    const reachOf = (x: number, y: number): number =>
+      Math.hypot(x - portal.center.x, y - portal.center.y);
+    let farInput = 0;
+    for (let i = 0; i < input.count; i += 3) {
+      if (
+        [0, 1, 2].every(
+          (corner) =>
+            reachOf(input.getX(i + corner), input.getY(i + corner)) >
+            portal.radius + longestEdge + 1e-6,
+        )
+      ) {
+        farInput += 1;
+      }
+    }
+    expect(farInput).toBeGreaterThan((input.count / 3) * 0.8);
+
+    let untouched = 0;
+    let area = 0;
+    const a = new THREE.Vector3();
+    const b = new THREE.Vector3();
+    const c = new THREE.Vector3();
+    for (let i = 0; i < output.count; i += 3) {
+      a.fromBufferAttribute(output, i);
+      b.fromBufferAttribute(output, i + 1);
+      c.fromBufferAttribute(output, i + 2);
+      // Aligned to the exact portal plane.
+      expect(Math.abs(a.z + 2)).toBeLessThan(1e-9);
+      expect(Math.abs(b.z + 2)).toBeLessThan(1e-9);
+      expect(Math.abs(c.z + 2)).toBeLessThan(1e-9);
+      area += b.clone().sub(a).cross(c.clone().sub(a)).length() / 2;
+
+      const reach = Math.min(
+        ...[a, b, c].map((corner) => {
+          inPlane.set(corner.x - portal.center.x, corner.y - portal.center.y);
+          return inPlane.length();
+        }),
+      );
+      if (reach > portal.radius + longestEdge) {
+        // Too far from the aperture to be cut: it keeps an input triangle's corners.
+        untouched += 1;
+        let kept = 0;
+        for (let j = 0; j < input.count && kept < 3; j += 1) {
+          const corner = new THREE.Vector3().fromBufferAttribute(input, j);
+          if (Math.abs(corner.x - a.x) < 1e-9 && Math.abs(corner.y - a.y) < 1e-9) kept += 1;
+          else if (Math.abs(corner.x - b.x) < 1e-9 && Math.abs(corner.y - b.y) < 1e-9) kept += 1;
+          else if (Math.abs(corner.x - c.x) < 1e-9 && Math.abs(corner.y - c.y) < 1e-9) kept += 1;
+        }
+        expect(kept).toBe(3);
+      }
+    }
+
+    // Every far triangle is whole (a cut piece always has a corner on the aperture), and only the
+    // aperture's area is gone.
+    expect(untouched).toBeGreaterThanOrEqual(farInput);
+    const apertureArea =
+      DEFAULT_APERTURE_SEGMENTS *
+      portal.radius ** 2 *
+      Math.tan(Math.PI / DEFAULT_APERTURE_SEGMENTS);
+    expect(Math.abs(area - (2.4 * 1.6 - apertureArea))).toBeLessThan(1e-6);
+    expect(cut.cutPortalIds).toEqual(['p1']);
   });
 });

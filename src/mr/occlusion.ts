@@ -386,6 +386,13 @@ function appendConvexFan(out: Triangle3[], poly: readonly Point3[]): void {
   }
 }
 
+/** Whether a portal-space point lies strictly inside the aperture's ellipse, short of its rim. */
+function insideUnitEllipse(point: Point3, invRx: number, invRy: number): boolean {
+  const nx = point.x * invRx;
+  const ny = point.y * invRy;
+  return nx * nx + ny * ny < 1 - 1e-9;
+}
+
 /**
  * Subtracts a circumscribed convex elliptical N-gon aperture (centered at local origin with
  * semi-axes `(radiusX, radiusY)`) from a single triangle in portal-local 3D coordinates. Preserves
@@ -415,6 +422,16 @@ function subtractApertureFromLocalTriangle(
 
   const invRx = 1 / rx;
   const invRy = 1 / ry;
+  // The aperture's ellipse is convex, so a triangle with every corner inside it lies wholly inside
+  // the aperture and leaves nothing. Most of a host mesh's triangles near a portal are these, and
+  // each used to walk every edge plane to reach the same answer.
+  if (
+    insideUnitEllipse(tri.a, invRx, invRy) &&
+    insideUnitEllipse(tri.b, invRx, invRy) &&
+    insideUnitEllipse(tri.c, invRx, invRy)
+  ) {
+    return true;
+  }
   let remaining: Point3[] = [
     { x: tri.a.x * invRx, y: tri.a.y * invRy, z: tri.a.z },
     { x: tri.b.x * invRx, y: tri.b.y * invRy, z: tri.b.z },
@@ -643,6 +660,133 @@ function toWorldPoint(point: Point3, worldMatrix: THREE.Matrix4): Point3 {
   return { x: _tmpVecA.x, y: _tmpVecA.y, z: _tmpVecA.z };
 }
 
+/** Scratch for the clipper's decision on one triangle: its signed distances to an edge line. */
+const _edgeDistances = new Float64Array(3);
+
+/**
+ * For a co-located triangle that cannot reach the aperture's circumscribed circle: whether the
+ * aperture clipper would still mark its surface as cut. Returns `undefined` when the triangle can
+ * reach that circle and needs the clipper.
+ *
+ * A clear triangle loses nothing, but the clipper marks the surface cut whenever it splits a
+ * triangle along the line of an aperture edge, and that mark is what aligns a host surface to the
+ * portal plane. So this follows the clipper's decision for a clear triangle step by step.
+ */
+function clearTriangleMark(tri: Triangle3, portal: CompiledPortal): boolean | undefined {
+  const rx = portal.radiusX;
+  const ry = portal.radiusY;
+  if (rx <= 1e-5 || ry <= 1e-5) return false;
+  const m = portal.worldMatrix.elements;
+  const center = portal.center;
+  const ux = m[0] as number;
+  const uy = m[1] as number;
+  const uz = m[2] as number;
+  const vx = m[4] as number;
+  const vy = m[5] as number;
+  const vz = m[6] as number;
+  const { a, b, c } = tri;
+  // The corners in portal space. Depth is left out: it does not bear on the aperture.
+  const ax = (a.x - center.x) * ux + (a.y - center.y) * uy + (a.z - center.z) * uz;
+  const ay = (a.x - center.x) * vx + (a.y - center.y) * vy + (a.z - center.z) * vz;
+  const bx = (b.x - center.x) * ux + (b.y - center.y) * uy + (b.z - center.z) * uz;
+  const by = (b.x - center.x) * vx + (b.y - center.y) * vy + (b.z - center.z) * vz;
+  const cx = (c.x - center.x) * ux + (c.y - center.y) * uy + (c.z - center.z) * uz;
+  const cy = (c.x - center.x) * vx + (c.y - center.y) * vy + (c.z - center.z) * vz;
+
+  // Every point of a triangle lies within its longest edge of a corner, so a triangle whose corners
+  // are all farther than that from the aperture's circumscribed radius cannot reach it.
+  const abx = b.x - a.x;
+  const aby = b.y - a.y;
+  const abz = b.z - a.z;
+  const bcx = c.x - b.x;
+  const bcy = c.y - b.y;
+  const bcz = c.z - b.z;
+  const cax = a.x - c.x;
+  const cay = a.y - c.y;
+  const caz = a.z - c.z;
+  const longestEdge = Math.sqrt(
+    Math.max(
+      abx * abx + aby * aby + abz * abz,
+      bcx * bcx + bcy * bcy + bcz * bcz,
+      cax * cax + cay * cay + caz * caz,
+    ),
+  );
+  const reach = Math.max(rx, ry) * portal.unitCircumradius + longestEdge;
+  const reachSq = reach * reach;
+  if (
+    ax * ax + ay * ay <= reachSq ||
+    bx * bx + by * by <= reachSq ||
+    cx * cx + cy * cy <= reachSq
+  ) {
+    return undefined;
+  }
+
+  // The clipper's own decision for a triangle outside the aperture: its bounding box test, then its
+  // walk over the aperture's edge lines until one leaves the triangle whole or splits it.
+  const crX = rx * portal.unitCircumradius;
+  const crY = ry * portal.unitCircumradius;
+  const minX = Math.min(ax, bx, cx);
+  const maxX = Math.max(ax, bx, cx);
+  const minY = Math.min(ay, by, cy);
+  const maxY = Math.max(ay, by, cy);
+  if (maxX < -crX || minX > crX || maxY < -crY || minY > crY) return false;
+  const invRx = 1 / rx;
+  const invRy = 1 / ry;
+  const nax = ax * invRx;
+  const nay = ay * invRy;
+  const nbx = bx * invRx;
+  const nby = by * invRy;
+  const ncx = cx * invRx;
+  const ncy = cy * invRy;
+  for (const { nx, ny } of portal.halfPlanes) {
+    _edgeDistances[0] = nx * nax + ny * nay - 1;
+    _edgeDistances[1] = nx * nbx + ny * nby - 1;
+    _edgeDistances[2] = nx * ncx + ny * ncy - 1;
+    let outside = 0;
+    let inside = 0;
+    for (let i = 0; i < 3; i += 1) {
+      const dCurr = _edgeDistances[i] as number;
+      const dNext = _edgeDistances[(i + 1) % 3] as number;
+      if (dCurr >= -CLIP_EPS) outside += 1;
+      if (dCurr <= CLIP_EPS) inside += 1;
+      if ((dCurr > CLIP_EPS && dNext < -CLIP_EPS) || (dCurr < -CLIP_EPS && dNext > CLIP_EPS)) {
+        outside += 1;
+        inside += 1;
+      }
+    }
+    // Whole triangle on the far side of this edge line: nothing to cut.
+    if (inside < 3) return false;
+    // A part on each side: the clipper cuts here and marks the surface.
+    if (outside >= 3) return true;
+  }
+  return true;
+}
+
+/** Drops one corner onto the portal plane along the portal's normal. */
+function dropOntoPortalPlane(
+  corner: Point3,
+  nx: number,
+  ny: number,
+  nz: number,
+  cx: number,
+  cy: number,
+  cz: number,
+): void {
+  const d = (corner.x - cx) * nx + (corner.y - cy) * ny + (corner.z - cz) * nz;
+  corner.x -= d * nx;
+  corner.y -= d * ny;
+  corner.z -= d * nz;
+}
+
+/** Drops a triangle's corners onto the portal plane, which is where the clipper put them. */
+function flattenOntoPortalPlane(tri: Triangle3, portal: CompiledPortal): void {
+  const { x: nx, y: ny, z: nz } = portal.normal;
+  const { x: cx, y: cy, z: cz } = portal.center;
+  dropOntoPortalPlane(tri.a, nx, ny, nz, cx, cy, cz);
+  dropOntoPortalPlane(tri.b, nx, ny, nz, cx, cy, cz);
+  dropOntoPortalPlane(tri.c, nx, ny, nz, cx, cy, cz);
+}
+
 function isTriangleCoLocatedWithPortal(
   tri: Triangle3,
   portal: CompiledPortal,
@@ -714,7 +858,6 @@ export function cutPortalApertures(
     if (!isKindCompatibleWithPortal(surface, portal)) continue;
 
     const compiled = compilePortal(portal, segments);
-    const nextTriangles: Triangle3[] = [];
     let portalCutThisSurface = false;
 
     // Identify co-located triangles first so shared corner vertices on a global mesh can be
@@ -731,50 +874,62 @@ export function cutPortalApertures(
 
     if (!anyCoLocated) continue;
 
+    // Decide whether this portal cuts the surface before building anything. A co-located triangle
+    // that cannot reach the aperture is judged without portal space or the clipper. Most of a host
+    // mesh's triangles are such, and each used to make that trip. Only a triangle that can reach
+    // the aperture is clipped.
+    const clipped = new Array<Triangle3[] | undefined>(triangles.length);
+    for (let i = 0; i < triangles.length; i += 1) {
+      if (coLocatedFlags[i] === 0) continue;
+      const tri = triangles[i] as Triangle3;
+      const clear = clearTriangleMark(tri, compiled);
+      if (clear === true) {
+        portalCutThisSurface = true;
+      } else if (clear === undefined) {
+        const localA = toPortalLocalPoint(tri.a, compiled.invWorld);
+        const localB = toPortalLocalPoint(tri.b, compiled.invWorld);
+        const localC = toPortalLocalPoint(tri.c, compiled.invWorld);
+        if (alignToPortalPlane) {
+          localA.z = 0;
+          localB.z = 0;
+          localC.z = 0;
+        }
+        const localPieces: Triangle3[] = [];
+        if (
+          subtractApertureFromLocalTriangle(
+            { a: localA, b: localB, c: localC },
+            compiled,
+            localPieces,
+          )
+        ) {
+          portalCutThisSurface = true;
+          clipped[i] = localPieces.map((piece) => ({
+            a: toWorldPoint(piece.a, compiled.worldMatrix),
+            b: toWorldPoint(piece.b, compiled.worldMatrix),
+            c: toWorldPoint(piece.c, compiled.worldMatrix),
+          }));
+        }
+      }
+    }
+
+    if (!portalCutThisSurface) continue;
+
+    // Co-located triangles now sit on the exact portal plane, so the host plane, an offset mesh
+    // and the portal rim share one plane with no oblique passthrough seam.
+    const nextTriangles: Triangle3[] = [];
     for (let i = 0; i < triangles.length; i += 1) {
       const tri = triangles[i] as Triangle3;
-      if (coLocatedFlags[i] === 0) {
-        // If this non-co-located triangle shares a vertex right on the shifted host wall, snap
-        // only vertices that lie within hostOffsetTolerance of the co-located portal plane if
-        // the surface actually gets cut. Keep it untouched otherwise so nearby fixtures stay solid.
-        nextTriangles.push(tri);
+      const pieces = clipped[i];
+      if (pieces) {
+        for (const piece of pieces) nextTriangles.push(piece);
         continue;
       }
-
-      const localA = toPortalLocalPoint(tri.a, compiled.invWorld);
-      const localB = toPortalLocalPoint(tri.b, compiled.invWorld);
-      const localC = toPortalLocalPoint(tri.c, compiled.invWorld);
-
-      if (alignToPortalPlane) {
-        localA.z = 0;
-        localB.z = 0;
-        localC.z = 0;
-      }
-
-      const localPieces: Triangle3[] = [];
-      const didCut = subtractApertureFromLocalTriangle(
-        { a: localA, b: localB, c: localC },
-        compiled,
-        localPieces,
-      );
-      if (didCut) {
-        portalCutThisSurface = true;
-        if (alignToPortalPlane) alignedToPortalPlane = true;
-      }
-
-      for (const piece of localPieces) {
-        nextTriangles.push({
-          a: toWorldPoint(piece.a, compiled.worldMatrix),
-          b: toWorldPoint(piece.b, compiled.worldMatrix),
-          c: toWorldPoint(piece.c, compiled.worldMatrix),
-        });
-      }
+      if (coLocatedFlags[i] !== 0 && alignToPortalPlane) flattenOntoPortalPlane(tri, compiled);
+      nextTriangles.push(tri);
     }
-
-    if (portalCutThisSurface) {
-      cutPortalIds.push(portal.id);
-      triangles = nextTriangles;
-    }
+    cutPortalIds.push(portal.id);
+    alignedToPortalPlane = alignToPortalPlane;
+    triangles = nextTriangles;
   }
 
   return {
@@ -1362,6 +1517,52 @@ interface OccluderEntry {
   revision: number;
   portalVersion: number;
   cutPortalIds: readonly string[];
+  /** Pose the geometry was built in. The occluder draws it at the surface's pose relative to this. */
+  readonly bakedWorld: THREE.Matrix4;
+}
+
+/** The transform a surface's vertices are given in. */
+function surfacePose(surface: OcclusionSurface): THREE.Matrix4 {
+  return surface.meshWorldMatrix ?? surface.worldMatrix;
+}
+
+/** True when `next` is `previous` at another pose: the same vertex and index buffers. */
+function isMovedMesh(previous: OcclusionSurface, next: OcclusionSurface): boolean {
+  return (
+    previous.vertices !== undefined &&
+    previous.vertices === next.vertices &&
+    previous.indices === next.indices
+  );
+}
+
+/**
+ * True when no portal can cut `surface`. A cut needs a point within the aperture's circumscribed
+ * radius of the portal's centre, so a surface whose box stays farther than that from every portal
+ * is clear. A surface without a box is never clear.
+ */
+const WIDEST_UNIT_CIRCUMRADIUS = 1 / Math.cos(Math.PI / 8);
+
+function isClearOfPortals(
+  surface: OcclusionSurface,
+  portals: readonly PortalAperture[],
+  hostOffsetTolerance: number,
+): boolean {
+  const bounds = surface.bounds;
+  if (!bounds) return false;
+  const { min, max } = bounds;
+  for (const portal of portals) {
+    const { rx, ry } = resolvePortalRadii(portal);
+    if (rx <= 1e-5 || ry <= 1e-5) continue;
+    const center = portal.center;
+    const dx = Math.max(min.x - center.x, 0, center.x - max.x);
+    const dy = Math.max(min.y - center.y, 0, center.y - max.y);
+    const dz = Math.max(min.z - center.z, 0, center.z - max.z);
+    // A cut point may sit as far as the tolerance off the portal plane, so the clear distance is
+    // measured from beyond that offset.
+    const clearBy = Math.hypot(Math.max(rx, ry) * WIDEST_UNIT_CIRCUMRADIUS, hostOffsetTolerance);
+    if (Math.hypot(dx, dy, dz) <= clearBy) return false;
+  }
+  return true;
 }
 
 function createDummyDepth2D(): THREE.DataTexture {
@@ -1639,16 +1840,42 @@ export function createOcclusionController(
     return true;
   }
 
+  /** The occluder draws its geometry at identity, because the geometry is in world space. */
+  function resetOccluderPose(entry: OccluderEntry): void {
+    for (const mesh of [entry.mesh, entry.debugMesh]) {
+      mesh.matrix.identity();
+      mesh.matrixWorldNeedsUpdate = true;
+    }
+  }
+
   function rebuildOccluderEntry(entry: OccluderEntry): void {
     const cut = cutPortalApertures(entry.surface, activePortals, cutOptions);
     entry.mesh.geometry.dispose();
     entry.mesh.geometry = cut.geometry;
     entry.debugMesh.geometry = cut.geometry;
+    entry.bakedWorld.copy(surfacePose(entry.surface));
+    resetOccluderPose(entry);
     entry.revision = entry.surface.revision;
     entry.portalVersion = portalVersion;
     entry.cutPortalIds = cut.cutPortalIds;
     entry.mesh.visible = entry.surface.visible ?? true;
     entry.debugMesh.visible = entry.mesh.visible;
+  }
+
+  /**
+   * A mesh that only moved keeps the geometry built for its last pose. Moving the occluder by the
+   * difference draws exactly what a rebuild would, without touching every triangle again.
+   */
+  function moveOccluderEntry(entry: OccluderEntry): void {
+    entry.mesh.matrix.multiplyMatrices(
+      surfacePose(entry.surface),
+      _tmpInvMat.copy(entry.bakedWorld).invert(),
+    );
+    entry.debugMesh.matrix.copy(entry.mesh.matrix);
+    for (const mesh of [entry.mesh, entry.debugMesh]) mesh.matrixWorldNeedsUpdate = true;
+    entry.mesh.visible = entry.surface.visible ?? true;
+    entry.debugMesh.visible = entry.mesh.visible;
+    entry.revision = entry.surface.revision;
   }
 
   function clearDepthAvailability(): void {
@@ -1765,12 +1992,15 @@ export function createOcclusionController(
           mesh.castShadow = false;
           mesh.receiveShadow = false;
           mesh.visible = surface.visible ?? true;
+          // The geometry is in world space, so the mesh's own matrix only ever moves it.
+          mesh.matrixAutoUpdate = false;
           roomMeshRoot.add(mesh);
 
           const debugMesh = new THREE.Mesh(cut.geometry, debugWireMaterial);
           debugMesh.name = `room-mesh-debug:${surface.id}`;
           debugMesh.visible = mesh.visible;
           debugMesh.raycast = () => undefined;
+          debugMesh.matrixAutoUpdate = false;
           roomMeshDebugRoot.add(debugMesh);
           occluders.set(surface.id, {
             surface,
@@ -1779,14 +2009,29 @@ export function createOcclusionController(
             revision: surface.revision,
             portalVersion,
             cutPortalIds: cut.cutPortalIds,
+            bakedWorld: surfacePose(surface).clone(),
           });
         } else {
+          const previous = existing.surface;
           existing.surface = surface;
-          if (existing.revision !== surface.revision || existing.portalVersion !== portalVersion) {
-            rebuildOccluderEntry(existing);
-          } else {
+          const stale =
+            existing.revision !== surface.revision || existing.portalVersion !== portalVersion;
+          if (!stale) {
             existing.mesh.visible = surface.visible ?? true;
             existing.debugMesh.visible = existing.mesh.visible;
+          } else if (
+            existing.portalVersion === portalVersion &&
+            existing.cutPortalIds.length === 0 &&
+            isMovedMesh(previous, surface) &&
+            isClearOfPortals(
+              surface,
+              activePortals,
+              cutOptions.hostOffsetTolerance ?? DEFAULT_HOST_OFFSET_TOLERANCE,
+            )
+          ) {
+            moveOccluderEntry(existing);
+          } else {
+            rebuildOccluderEntry(existing);
           }
         }
       }

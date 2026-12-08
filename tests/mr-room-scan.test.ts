@@ -12,6 +12,7 @@ import {
   VIRTUAL_CONSOLE_TABLE,
   VIRTUAL_ROOM_DIMENSIONS,
 } from '../src/mr/virtual-room.ts';
+import { gridPatch } from './room-mesh-fixtures.ts';
 
 function makePose(
   position: THREE.Vector3,
@@ -262,6 +263,65 @@ describe('WebXR plane and mesh ingestion', () => {
     expect(snap3.revision).toBeGreaterThan(snap1.revision);
     expect(model.getSurfacesByKind('floor')[0]?.revision).toBe(2);
     expect(model.getSurfacesByKind('wall')[0]?.revision).toBe(1);
+  });
+
+  it('keeps a mesh surface bounds exact when only its pose moves, without cloning every vertex', () => {
+    const { vertices, indices } = gridPatch(40, 30, 2, 1.5, 0.01);
+    const mesh = {
+      meshSpace: {} as XRSpace,
+      vertices,
+      indices,
+      lastChangedTime: 300,
+      semanticLabel: 'wall_face',
+    } as XRMesh;
+    const poseAt = (x: number, yaw: number): XRPose =>
+      makePose(
+        new THREE.Vector3(x, 0, -2),
+        new THREE.Quaternion().setFromEuler(new THREE.Euler(0.3, yaw, 0.1)),
+      );
+    const model = createRoomSurfaceModel({ emptyGraceMs: 0 });
+    const first = makeFrame({
+      enabledFeatures: ['mesh-detection'],
+      meshes: [{ mesh, pose: poseAt(0, 0.2) }],
+    });
+    model.updateFromFrame(first.frame, first.referenceSpace, { nowMs: 10 });
+    const before = model.surfaces[0];
+    if (!before) throw new Error('expected the mesh surface');
+
+    const cloneSpy = vi.spyOn(THREE.Vector3.prototype, 'clone');
+    const moved = makeFrame({
+      enabledFeatures: ['mesh-detection'],
+      meshes: [{ mesh, pose: poseAt(0.001, 0.2005) }],
+    });
+    const surface = model.updateFromFrame(moved.frame, moved.referenceSpace, { nowMs: 26 })
+      .surfaces[0];
+    const clones = cloneSpy.mock.calls.length;
+    cloneSpy.mockRestore();
+
+    expect(surface?.revision).toBe(before.revision + 1);
+    expect(clones).toBeLessThan(200);
+
+    // The same box a pass over every world vertex gives, together with the fitted polygon.
+    const poseMatrix = new THREE.Matrix4().fromArray(poseAt(0.001, 0.2005).transform.matrix);
+    const expected = new THREE.Box3();
+    const corner = new THREE.Vector3();
+    for (let i = 0; i + 2 < vertices.length; i += 3) {
+      expected.expandByPoint(
+        corner
+          .set(vertices[i] ?? 0, vertices[i + 1] ?? 0, vertices[i + 2] ?? 0)
+          .applyMatrix4(poseMatrix),
+      );
+    }
+    if (!surface) throw new Error('expected the moved mesh surface');
+    for (const point of surface.localPolygon) {
+      expected.expandByPoint(corner.set(point.x, 0, point.z).applyMatrix4(surface.worldMatrix));
+    }
+    const bounds = surface.bounds;
+    if (!bounds) throw new Error('expected bounds');
+    for (const axis of ['x', 'y', 'z'] as const) {
+      expect(bounds.min[axis]).toBeCloseTo(expected.min[axis], 5);
+      expect(bounds.max[axis]).toBeCloseTo(expected.max[axis], 5);
+    }
   });
 
   it('ingests detectedMeshes and extracts tabletop polygon/normal/AABB for 3D furniture meshes', () => {

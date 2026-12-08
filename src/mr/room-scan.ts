@@ -285,7 +285,7 @@ export interface BuildRoomSurfaceParams {
   readonly lastChangedTime: number;
   readonly worldMatrix: THREE.Matrix4;
   readonly localPolygon: readonly LocalPolygonPoint[];
-  readonly extraBoundsPoints?: readonly THREE.Vector3[];
+  readonly extraBounds?: THREE.Box3;
   readonly meshVertices?: Float32Array;
   readonly meshWorldMatrix?: THREE.Matrix4;
   readonly meshIndices?: Uint32Array;
@@ -298,8 +298,8 @@ export function buildRoomSurfaceFromLocalPolygon(params: BuildRoomSurfaceParams)
   const localPolygon = params.localPolygon.map((p) => ({ x: p.x, z: p.z }));
   const polygon = localPolygon.map((p) => new THREE.Vector3(p.x, 0, p.z).applyMatrix4(worldMatrix));
   const bounds = new THREE.Box3();
-  if (params.extraBoundsPoints && params.extraBoundsPoints.length > 0) {
-    for (const vertex of params.extraBoundsPoints) bounds.expandByPoint(vertex);
+  if (params.extraBounds) {
+    bounds.union(params.extraBounds);
     for (const vertex of polygon) bounds.expandByPoint(vertex);
   } else {
     bounds.setFromPoints(polygon);
@@ -377,6 +377,35 @@ interface ExtractedMeshLocal {
   readonly localToMeshMatrix: THREE.Matrix4;
   readonly localPolygon: readonly LocalPolygonPoint[];
   readonly localVertices: readonly THREE.Vector3[];
+}
+
+/**
+ * World box of a mesh's vertices. It reads the buffer directly, so a pose change bounds the mesh
+ * without making a point object for every vertex.
+ */
+function worldBoundsOfVertices(vertices: Float32Array, matrix: THREE.Matrix4): THREE.Box3 {
+  const e = matrix.elements;
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+  for (let i = 0; i + 2 < vertices.length; i += 3) {
+    const x = vertices[i] ?? 0;
+    const y = vertices[i + 1] ?? 0;
+    const z = vertices[i + 2] ?? 0;
+    const wx = e[0] * x + e[4] * y + e[8] * z + (e[12] as number);
+    const wy = e[1] * x + e[5] * y + e[9] * z + (e[13] as number);
+    const wz = e[2] * x + e[6] * y + e[10] * z + (e[14] as number);
+    if (wx < minX) minX = wx;
+    if (wx > maxX) maxX = wx;
+    if (wy < minY) minY = wy;
+    if (wy > maxY) maxY = wy;
+    if (wz < minZ) minZ = wz;
+    if (wz > maxZ) maxZ = wz;
+  }
+  return new THREE.Box3(new THREE.Vector3(minX, minY, minZ), new THREE.Vector3(maxX, maxY, maxZ));
 }
 
 function extractMeshLocalGeometry(
@@ -1009,9 +1038,6 @@ export function createRoomSurfaceModel(options: RoomSurfaceModelOptions = {}): R
           nextSurfaces.push(previous);
           continue;
         }
-        const extraBoundsPoints = extracted.localVertices.map((v) =>
-          v.clone().applyMatrix4(meshPoseMatrix),
-        );
         nextSurfaces.push(
           buildRoomSurfaceFromLocalPolygon({
             id: tracked.id,
@@ -1021,7 +1047,8 @@ export function createRoomSurfaceModel(options: RoomSurfaceModelOptions = {}): R
             lastChangedTime: scanned.lastChangedTime,
             worldMatrix,
             localPolygon: extracted.localPolygon,
-            extraBoundsPoints,
+            // Read from the buffer, so a pose change bounds the mesh without a point per vertex.
+            extraBounds: worldBoundsOfVertices(scanned.vertices, meshPoseMatrix),
             meshVertices: scanned.vertices,
             meshWorldMatrix: meshPoseMatrix,
             meshIndices: scanned.indices,
