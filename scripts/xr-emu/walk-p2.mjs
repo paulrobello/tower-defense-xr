@@ -934,6 +934,83 @@ try {
     resultPanelSettings,
   );
 
+  // Every effect the pools own, alive in the same frames: the combat VFX draw budget. A live
+  // mortar shell is fed to the renderer for these frames, so every pooled mesh has something to draw.
+  const vfxStress = await page.evaluate(() => {
+    const emu = window.__xrEmu;
+    const app = window.__riftBastionApp;
+    const renderer = app.blockouts;
+    emu.resetVfxDrawLog();
+    const origin = { x: 0.2, y: 1.1, z: -1.2 };
+    const target = { x: 0.5, y: 1.0, z: -1.5 };
+    const up = { x: 0, y: 1, z: 0 };
+    const fired = (turretKind) => ({
+      type: 'turret-fired',
+      tick: 1,
+      timeSec: 0.016,
+      turretId: `stress-${turretKind}`,
+      turretKind,
+      tier: 'T1',
+      damageType: 'kinetic',
+      targetEnemyId: 'stress-enemy',
+      fromPosition: origin,
+      toPosition: target,
+      projectileId: null,
+    });
+    const shell = {
+      id: 'stress-shell',
+      turretId: 'stress-mortar',
+      turretKind: 'plasma-mortar',
+      tier: 'T1',
+      damageType: 'plasma',
+      targetEnemyId: null,
+      startPosition: origin,
+      targetPosition: target,
+      position: target,
+      velocity: { x: 0, y: 0, z: 0 },
+      arcHeightM: 0.5,
+      speedMps: 4,
+      elapsedSec: 0,
+      flightDurationSec: 1,
+      progress: 0.2,
+      damage: 1,
+    };
+    renderer.vfx.spawnMuzzleFlash(origin, 0xffffff);
+    renderer.vfx.spawnShellCasing(origin, up);
+    renderer.vfx.spawnImpactBurst(target, 0xffffff, 8);
+    renderer.vfx.spawnDeathBurst(target, 0xffffff, true);
+    renderer.vfx.spawnPlasmaExplosion(target, 0.8);
+    renderer.vfx.spawnBlastSphere(target, 1.25, 0xffffff, 0.45);
+    renderer.vfx.spawnRailRings(origin, target);
+    renderer.vfx.spawnShockRing(origin, up, 1.2, 0xffffff, 0.38);
+    const sync = renderer.syncFromSim;
+    renderer.syncFromSim = (snapshot, events, dt, camera) =>
+      sync({ ...snapshot, projectiles: [shell] }, events, dt, camera);
+    try {
+      renderer.syncFromSim(
+        app.sim.getState(),
+        [
+          fired('autocannon'),
+          fired('rail-sniper'),
+          fired('cryo-arc'),
+          {
+            type: 'enemy-ranged-fired',
+            tick: 1,
+            timeSec: 0.016,
+            enemyId: 'stress-enemy',
+            fromPosition: target,
+            toPosition: origin,
+          },
+        ],
+        0.016,
+      );
+      return emu.frames(2).then(() => emu.vfxDrawSummary());
+    } finally {
+      renderer.syncFromSim = sync;
+    }
+  });
+  record('xr-vfx-draw-calls', vfxStress.maxDraws <= 12, vfxStress);
+
   // Nothing may link a shader after launch. A program linked in play hitches the frame it links in,
   // so this covers session entry, both wheels, both waves, the result panel and Settings.
   const uploadsAfterLaunch = await page.evaluate(() => window.__xrEmu.uploadSummary());

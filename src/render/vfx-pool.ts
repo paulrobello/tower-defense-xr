@@ -93,6 +93,8 @@ export interface VfxPoolStats {
   readonly totalActive: number;
 }
 
+type MutableVfxPoolStats = { -readonly [K in keyof VfxPoolStats]: VfxPoolStats[K] };
+
 export interface CombatVfxPool {
   readonly group: THREE.Group;
   readonly stats: Readonly<VfxPoolStats>;
@@ -201,6 +203,8 @@ export function createCombatVfxPool(
       side: THREE.DoubleSide,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
+      // A flat ring seen from either side, drawn once rather than once per side.
+      forceSinglePass: true,
       polygonOffset: true,
       polygonOffsetFactor: -2,
       polygonOffsetUnits: -2,
@@ -343,7 +347,7 @@ export function createCombatVfxPool(
   let rngState = 0x9e3779b9;
   let disposed = false;
 
-  let stats: VfxPoolStats = {
+  const stats: MutableVfxPoolStats = {
     activeSparks: 0,
     activeFlashes: 0,
     activeRings: 0,
@@ -644,13 +648,12 @@ export function createCombatVfxPool(
     if (blastMesh.instanceColor) blastMesh.instanceColor.needsUpdate = true;
     blastOpacity.needsUpdate = true;
 
-    stats = {
-      activeSparks,
-      activeFlashes,
-      activeRings,
-      activeBlasts,
-      totalActive: activeSparks + activeFlashes + activeRings + activeBlasts,
-    };
+    // Written in place: one counts object for the pool's life, none made per frame.
+    stats.activeSparks = activeSparks;
+    stats.activeFlashes = activeFlashes;
+    stats.activeRings = activeRings;
+    stats.activeBlasts = activeBlasts;
+    stats.totalActive = activeSparks + activeFlashes + activeRings + activeBlasts;
   }
 
   function clear(): void {
@@ -662,13 +665,11 @@ export function createCombatVfxPool(
     flashMesh.count = 0;
     ringMesh.count = 0;
     blastMesh.count = 0;
-    stats = {
-      activeSparks: 0,
-      activeFlashes: 0,
-      activeRings: 0,
-      activeBlasts: 0,
-      totalActive: 0,
-    };
+    stats.activeSparks = 0;
+    stats.activeFlashes = 0;
+    stats.activeRings = 0;
+    stats.activeBlasts = 0;
+    stats.totalActive = 0;
   }
 
   return {

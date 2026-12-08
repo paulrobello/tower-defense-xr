@@ -532,6 +532,245 @@ describe('P2-T5: BlockoutRenderer (Core, Portals, 4 Turrets × 3 Tiers, 6 Invade
     renderer.dispose();
   });
 
+  it('updates the weapon effects in place across the frames of a firefight', () => {
+    const scene = new THREE.Scene();
+    const renderer = createBlockoutRenderer(scene);
+    const snapshot = createCombatSimulation({ seed: 7 }).getState();
+    renderer.syncFromSim(snapshot, [], 0);
+    // One counts object for the renderer's life, so a frame makes none.
+    const counts = renderer.fxCounts;
+    const origin = { x: 0, y: 1, z: -1 };
+    const target = { x: 0.6, y: 1.1, z: -1.6 };
+    const fired = (turretKind: 'autocannon' | 'rail-sniper' | 'cryo-arc') => ({
+      type: 'turret-fired' as const,
+      tick: 1,
+      timeSec: 0.016,
+      turretId: `turret-${turretKind}`,
+      turretKind,
+      tier: 'T1' as const,
+      damageType: 'kinetic' as const,
+      targetEnemyId: 'enemy-1',
+      fromPosition: origin,
+      toPosition: target,
+      projectileId: null,
+    });
+
+    renderer.syncFromSim(
+      snapshot,
+      [
+        fired('autocannon'),
+        fired('rail-sniper'),
+        fired('cryo-arc'),
+        {
+          type: 'enemy-ranged-fired',
+          tick: 1,
+          timeSec: 0.016,
+          enemyId: 'enemy-1',
+          fromPosition: target,
+          toPosition: origin,
+        },
+      ],
+      0.016,
+    );
+    expect(renderer.fxCounts).toBe(counts);
+    // Autocannon and enemy shots are tracers; each cryo link is three jagged segments.
+    expect(counts.activeTracers).toBe(2);
+    expect(counts.activeRailBeams).toBe(1);
+    expect(counts.activeCryoSegments).toBe(3);
+    // One muzzle flash per shot plus the rail's exit flash; sparks from the autocannon's impact
+    // and casing, the rail's exit burst and the cryo impact; three rings along the rail beam.
+    expect(renderer.vfx.stats.activeFlashes).toBe(4);
+    expect(renderer.vfx.stats.activeSparks).toBe(23);
+    expect(renderer.vfx.stats.activeRings).toBe(3);
+
+    for (let frame = 0; frame < 60; frame += 1) renderer.syncFromSim(snapshot, [], 0.016);
+    expect(renderer.fxCounts).toBe(counts);
+    expect(
+      counts.activeTracers +
+        counts.activeMortarShells +
+        counts.activeCryoSegments +
+        counts.activeRailBeams +
+        counts.activeBlastSpheres,
+    ).toBe(0);
+    renderer.dispose();
+  });
+
+  it('draws tracers, cryo links and rail beams through one instanced mesh', () => {
+    const scene = new THREE.Scene();
+    const renderer = createBlockoutRenderer(scene);
+    const snapshot = createCombatSimulation({ seed: 7 }).getState();
+    const origin = { x: 0, y: 1, z: -1 };
+    const target = { x: 0.6, y: 1.1, z: -1.6 };
+    const fired = (turretKind: 'autocannon' | 'rail-sniper' | 'cryo-arc') => ({
+      type: 'turret-fired' as const,
+      tick: 1,
+      timeSec: 0.016,
+      turretId: `turret-${turretKind}`,
+      turretKind,
+      tier: 'T1' as const,
+      damageType: 'kinetic' as const,
+      targetEnemyId: 'enemy-1',
+      fromPosition: origin,
+      toPosition: target,
+      projectileId: null,
+    });
+    renderer.syncFromSim(
+      snapshot,
+      [
+        fired('autocannon'),
+        fired('rail-sniper'),
+        fired('cryo-arc'),
+        {
+          type: 'enemy-ranged-fired',
+          tick: 1,
+          timeSec: 0.016,
+          enemyId: 'enemy-1',
+          fromPosition: target,
+          toPosition: origin,
+        },
+      ],
+      0.016,
+    );
+
+    // Two weapon meshes in all: the beams, and the mortar shells.
+    const weaponMeshes = renderer.fxGroup.children
+      .map((child) => child.name)
+      .filter((name) => name.startsWith('instanced-fx-'))
+      .sort();
+    expect(weaponMeshes).toEqual(['instanced-fx-beams', 'instanced-fx-mortar-shells']);
+
+    // Tracers first, then cryo segments, then rail beams, each coloured as its own material was.
+    const beams = renderer.beamInstancedMesh;
+    expect(beams.count).toBe(6);
+    const colour = new THREE.Color();
+    const colourAt = (index: number): number => beams.getColorAt(index, colour).getHex();
+    expect([0, 1, 2, 3, 4, 5].map(colourAt)).toEqual([
+      0xf59e0b, 0xf59e0b, 0x22d3ee, 0x22d3ee, 0x22d3ee, 0x7dd3fc,
+    ]);
+    // A mesh with instance colours needs its own shader program, so the colours exist from the
+    // start and the load veil compiles that program.
+    expect(beams.instanceColor).not.toBeNull();
+    renderer.dispose();
+  });
+
+  it('puts the effect of every combat event in the pools and adds nothing to the scene', () => {
+    const scene = new THREE.Scene();
+    const renderer = createBlockoutRenderer(scene);
+    const snapshot = createCombatSimulation({ seed: 7 }).getState();
+    renderer.syncFromSim(snapshot, [], 0);
+    const countObjects = (): number => {
+      let count = 0;
+      scene.traverse(() => {
+        count += 1;
+      });
+      return count;
+    };
+    const objectsBefore = countObjects();
+    const pooledMeshes = renderer.vfx.group.children.length + renderer.fxGroup.children.length;
+    const at = { x: 0.2, y: 1, z: -1.2 };
+    const base = { tick: 1, timeSec: 0.016 };
+    const fired = (turretKind: 'autocannon' | 'plasma-mortar' | 'cryo-arc' | 'rail-sniper') => ({
+      type: 'turret-fired' as const,
+      ...base,
+      turretId: `turret-${turretKind}`,
+      turretKind,
+      tier: 'T1' as const,
+      damageType: 'kinetic' as const,
+      targetEnemyId: 'enemy-1',
+      fromPosition: at,
+      toPosition: { x: 0.6, y: 1.1, z: -1.6 },
+      projectileId: null,
+    });
+
+    renderer.syncFromSim(
+      snapshot,
+      [
+        // The four weapons.
+        fired('autocannon'),
+        fired('plasma-mortar'),
+        fired('cryo-arc'),
+        fired('rail-sniper'),
+        // A hit, a death, the mortar's blast, the Disruptor's EMP dome and the Core shield ripple.
+        {
+          type: 'enemy-hit',
+          ...base,
+          enemyId: 'enemy-1',
+          archetypeId: 'carapace-brute',
+          turretId: 'turret-autocannon',
+          damageType: 'kinetic',
+          damage: 10,
+          remainingHp: 90,
+          maxHp: 100,
+          position: at,
+          isDot: false,
+          isSplash: false,
+          isChain: false,
+          isPiercing: false,
+        },
+        {
+          type: 'enemy-killed',
+          ...base,
+          enemyId: 'enemy-1',
+          archetypeId: 'carapace-brute',
+          turretId: 'turret-autocannon',
+          damageType: 'kinetic',
+          position: at,
+          creditBounty: 10,
+          scoreAwarded: 10,
+          totalCredits: 410,
+          totalScore: 10,
+          isBoss: false,
+        },
+        {
+          type: 'projectile-impact',
+          ...base,
+          projectileId: 'shell',
+          turretId: 'turret-plasma-mortar',
+          turretKind: 'plasma-mortar',
+          damageType: 'plasma',
+          position: at,
+          aoeRadiusM: 0.65,
+          hitEnemyIds: [],
+        },
+        {
+          type: 'turret-disrupted',
+          ...base,
+          turretId: 'turret-autocannon',
+          turretKind: 'autocannon',
+          sourceEnemyId: 'enemy-2',
+          sourceArchetypeId: 'rift-disruptor',
+          position: at,
+          durationSec: 4,
+          immunityCooldownSec: 5,
+        },
+        {
+          type: 'core-hit',
+          ...base,
+          enemyId: 'enemy-2',
+          archetypeId: 'rift-disruptor',
+          damage: 5,
+          remainingCoreHp: 95,
+          maxCoreHp: 100,
+          position: at,
+        },
+      ],
+      0.016,
+    );
+
+    const stats = renderer.vfx.stats;
+    expect(stats.activeSparks).toBe(67);
+    expect(stats.activeFlashes).toBe(7);
+    // The blast spheres are the mortar's explosion, the EMP dome and the death burst.
+    expect(stats.activeBlasts).toBe(3);
+    // Three rings ride the rail beam; the fourth is the Core shield's ripple.
+    expect(stats.activeRings).toBe(4);
+    expect(countObjects()).toBe(objectsBefore);
+    expect(renderer.vfx.group.children.length + renderer.fxGroup.children.length).toBe(
+      pooledMeshes,
+    );
+    renderer.dispose();
+  });
+
   it('keeps HP bar fill above background, billboards HP bars toward camera and hides closed portal vortex rings', () => {
     const scene = new THREE.Scene();
     const renderer = createBlockoutRenderer(scene);

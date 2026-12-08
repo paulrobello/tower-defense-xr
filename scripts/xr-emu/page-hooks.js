@@ -178,6 +178,7 @@
     // the object being drawn names the owner of each storage upload.
     const renderBufferDirect = renderer.renderBufferDirect;
     renderer.renderBufferDirect = function (...args) {
+      probe.countVfxDraw(args[4]);
       const names = [];
       for (let node = args[4]; node && names.length < 3; node = node.parent) {
         names.push(`${node.type}${node.name ? `:${node.name}` : ''}`);
@@ -201,6 +202,54 @@
     };
     probe.drawnObjects = new WeakSet();
     probe.firstDraws = [];
+    // Combat effects are pooled into a few instanced meshes. A walk checks that no XR frame draws
+    // more of them than the budget allows, counting draws the way three.js reports them, once per
+    // eye. Frame 0 is the desktop view before a session and does not count.
+    const vfxDrawLog = {
+      frame: 0,
+      meshes: new Set(),
+      draws: 0,
+      maxDraws: 0,
+      maxMeshes: [],
+      maxFrame: 0,
+      frames: 0,
+    };
+    probe.vfxDrawLog = vfxDrawLog;
+    probe.countVfxDraw = (object) => {
+      if (probe.frameIndex < 1 || typeof object?.name !== 'string') return;
+      if (!object.name.startsWith('vfx-instanced-') && !object.name.startsWith('instanced-fx-')) {
+        return;
+      }
+      if (vfxDrawLog.frame !== probe.frameIndex) {
+        vfxDrawLog.frame = probe.frameIndex;
+        vfxDrawLog.frames += 1;
+        vfxDrawLog.meshes.clear();
+        vfxDrawLog.draws = 0;
+      }
+      vfxDrawLog.meshes.add(object.name);
+      vfxDrawLog.draws += 1;
+      if (vfxDrawLog.draws > vfxDrawLog.maxDraws) {
+        vfxDrawLog.maxDraws = vfxDrawLog.draws;
+        vfxDrawLog.maxMeshes = [...vfxDrawLog.meshes];
+        vfxDrawLog.maxFrame = probe.frameIndex;
+      }
+    };
+    /** The busiest frame since the log started or was last reset. */
+    probe.vfxDrawSummary = () => ({
+      maxDraws: vfxDrawLog.maxDraws,
+      maxMeshes: [...vfxDrawLog.maxMeshes],
+      maxFrame: vfxDrawLog.maxFrame,
+      frames: vfxDrawLog.frames,
+    });
+    probe.resetVfxDrawLog = () => {
+      vfxDrawLog.frame = 0;
+      vfxDrawLog.meshes.clear();
+      vfxDrawLog.draws = 0;
+      vfxDrawLog.maxDraws = 0;
+      vfxDrawLog.maxMeshes = [];
+      vfxDrawLog.maxFrame = 0;
+      vfxDrawLog.frames = 0;
+    };
     probe.uploadLog = [];
     const wrap = (name, before) => {
       const original = gl[name];

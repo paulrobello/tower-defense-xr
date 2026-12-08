@@ -75,6 +75,11 @@ export const MAX_INSTANCED_TRACERS = 64;
 export const MAX_INSTANCED_MORTAR_SHELLS = 32;
 export const MAX_INSTANCED_CRYO_SEGMENTS = 64;
 export const MAX_INSTANCED_RAIL_BEAMS = 24;
+export const MAX_INSTANCED_BEAMS =
+  MAX_INSTANCED_TRACERS + MAX_INSTANCED_CRYO_SEGMENTS + MAX_INSTANCED_RAIL_BEAMS;
+const TRACER_COLOR = 0xf59e0b;
+const CRYO_COLOR = 0x22d3ee;
+const RAIL_COLOR = 0x7dd3fc;
 export const MAX_INSTANCED_HP_BARS = MAX_ACTIVE_ENEMIES + 8;
 
 const CRYO_SUBSEGMENTS_PER_LINK = 3;
@@ -181,6 +186,8 @@ export interface WeaponFxCounts {
   readonly activeHpBars: number;
 }
 
+type MutableWeaponFxCounts = { -readonly [K in keyof WeaponFxCounts]: WeaponFxCounts[K] };
+
 export interface BlockoutRendererOptions {
   /** Whether to patch blockout materials with WebXR depth-sensing occlusion when `occlusion` is provided (default `true`). */
   readonly enableDepthOcclusion?: boolean;
@@ -203,10 +210,9 @@ export interface BlockoutRenderer {
   readonly turrets: ReadonlyMap<string, TurretBlockout>;
   readonly enemies: ReadonlyMap<string, EnemyBlockout>;
   readonly fxCounts: Readonly<WeaponFxCounts>;
-  readonly tracerInstancedMesh: THREE.InstancedMesh;
+  /** Tracers, cryo links and rail beams, one draw for all three. */
+  readonly beamInstancedMesh: THREE.InstancedMesh;
   readonly mortarShellInstancedMesh: THREE.InstancedMesh;
-  readonly cryoArcInstancedMesh: THREE.InstancedMesh;
-  readonly railBeamInstancedMesh: THREE.InstancedMesh;
   readonly hpBgInstancedMesh: THREE.InstancedMesh;
   readonly hpFillInstancedMesh: THREE.InstancedMesh;
   syncFromSim(
@@ -1811,9 +1817,9 @@ export function createBlockoutRenderer(
   const unitSegmentCylGeo = trackGeo(new THREE.CylinderGeometry(1, 1, 1, 8));
   const unitSphereGeo = trackGeo(new THREE.SphereGeometry(1, 12, 10));
 
-  const tracerMat = trackMat(
+  const beamMat = trackMat(
     new THREE.MeshBasicMaterial({
-      color: 0xf59e0b,
+      color: 0xffffff,
       transparent: true,
       opacity: 0.95,
       depthWrite: false,
@@ -1824,31 +1830,21 @@ export function createBlockoutRenderer(
       color: 0xff5722,
     }),
   );
-  const cryoBeamMat = trackMat(
-    new THREE.MeshBasicMaterial({
-      color: 0x22d3ee,
-      transparent: true,
-      opacity: 0.92,
-      depthWrite: false,
-    }),
-  );
-  const railBeamMat = trackMat(
-    new THREE.MeshBasicMaterial({
-      color: 0x7dd3fc,
-      transparent: true,
-      opacity: 0.96,
-      depthWrite: false,
-    }),
-  );
-
-  const tracerInstancedMesh = new THREE.InstancedMesh(
+  // The beams share a geometry and a material, so they are one instanced mesh and one draw,
+  // told apart by their instance colours.
+  const beamInstancedMesh = new THREE.InstancedMesh(
     unitSegmentCylGeo,
-    tracerMat,
-    MAX_INSTANCED_TRACERS,
+    beamMat,
+    MAX_INSTANCED_BEAMS,
   );
-  tracerInstancedMesh.name = 'instanced-fx-kinetic-tracers';
-  tracerInstancedMesh.count = 0;
-  tracerInstancedMesh.frustumCulled = false;
+  beamInstancedMesh.name = 'instanced-fx-beams';
+  beamInstancedMesh.count = 0;
+  beamInstancedMesh.frustumCulled = false;
+  beamInstancedMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  // Allocated here, not on the first shot: a mesh with instance colours needs a different shader
+  // program, and the load veil only compiles the variant that already exists.
+  beamInstancedMesh.setColorAt(0, _color.setHex(TRACER_COLOR));
+  beamInstancedMesh.instanceColor?.setUsage(THREE.DynamicDrawUsage);
 
   const mortarShellInstancedMesh = new THREE.InstancedMesh(
     unitSphereGeo,
@@ -1859,35 +1855,15 @@ export function createBlockoutRenderer(
   mortarShellInstancedMesh.count = 0;
   mortarShellInstancedMesh.frustumCulled = false;
 
-  const cryoArcInstancedMesh = new THREE.InstancedMesh(
-    unitSegmentCylGeo,
-    cryoBeamMat,
-    MAX_INSTANCED_CRYO_SEGMENTS,
-  );
-  cryoArcInstancedMesh.name = 'instanced-fx-cryo-chains';
-  cryoArcInstancedMesh.count = 0;
-  cryoArcInstancedMesh.frustumCulled = false;
-
-  const railBeamInstancedMesh = new THREE.InstancedMesh(
-    unitSegmentCylGeo,
-    railBeamMat,
-    MAX_INSTANCED_RAIL_BEAMS,
-  );
-  railBeamInstancedMesh.name = 'instanced-fx-rail-beams';
-  railBeamInstancedMesh.count = 0;
-  railBeamInstancedMesh.frustumCulled = false;
-
-  fxGroup.add(
-    tracerInstancedMesh,
-    mortarShellInstancedMesh,
-    cryoArcInstancedMesh,
-    railBeamInstancedMesh,
-  );
+  fxGroup.add(beamInstancedMesh, mortarShellInstancedMesh);
 
   const activeTracers: ActiveTracerFx[] = [];
   const activeCryoSegments: ActiveBeamSegmentFx[] = [];
   const activeRailBeams: ActiveBeamSegmentFx[] = [];
   const mortarVisualOffsets = new Map<string, Vec3>();
+  // Reused from frame to frame, so updating the effects makes no per-frame garbage.
+  const liveProjectileIds = new Set<string>();
+  const tracerSegment = { start: { x: 0, y: 0, z: 0 }, end: { x: 0, y: 0, z: 0 } };
 
   function resolveTurretMuzzleWorldPosition(turretId: string, fallback: Readonly<Vec3>): Vec3 {
     const view = turretAssetViews.get(turretId);
@@ -1899,7 +1875,7 @@ export function createBlockoutRenderer(
     return { x: fallback.x, y: fallback.y, z: fallback.z };
   }
 
-  let fxCounts: WeaponFxCounts = {
+  const fxCounts: MutableWeaponFxCounts = {
     activeTracers: 0,
     activeMortarShells: 0,
     activeBlastSpheres: 0,
@@ -2164,10 +2140,8 @@ export function createBlockoutRenderer(
     get fxCounts() {
       return fxCounts;
     },
-    tracerInstancedMesh,
+    beamInstancedMesh,
     mortarShellInstancedMesh,
-    cryoArcInstancedMesh,
-    railBeamInstancedMesh,
     hpBgInstancedMesh,
     hpFillInstancedMesh,
 
@@ -2890,28 +2864,24 @@ export function createBlockoutRenderer(
 
         const t0 = Math.max(0, tr.elapsedSec / tr.durationSec - 0.35);
         const t1 = Math.min(1, tr.elapsedSec / tr.durationSec + 0.35);
-        const segStart: Vec3 = {
-          x: tr.from.x + (tr.to.x - tr.from.x) * t0,
-          y: tr.from.y + (tr.to.y - tr.from.y) * t0,
-          z: tr.from.z + (tr.to.z - tr.from.z) * t0,
-        };
-        const segEnd: Vec3 = {
-          x: tr.from.x + (tr.to.x - tr.from.x) * t1,
-          y: tr.from.y + (tr.to.y - tr.from.y) * t1,
-          z: tr.from.z + (tr.to.z - tr.from.z) * t1,
-        };
+        const { start: segStart, end: segEnd } = tracerSegment;
+        segStart.x = tr.from.x + (tr.to.x - tr.from.x) * t0;
+        segStart.y = tr.from.y + (tr.to.y - tr.from.y) * t0;
+        segStart.z = tr.from.z + (tr.to.z - tr.from.z) * t0;
+        segEnd.x = tr.from.x + (tr.to.x - tr.from.x) * t1;
+        segEnd.y = tr.from.y + (tr.to.y - tr.from.y) * t1;
+        segEnd.z = tr.from.z + (tr.to.z - tr.from.z) * t1;
         orientSegmentMatrix(segStart, segEnd, 0.014 * GAMEPLAY_OBJECT_SCALE, _mat4);
-        tracerInstancedMesh.setMatrixAt(tracerWrite, _mat4);
+        beamInstancedMesh.setMatrixAt(tracerWrite, _mat4);
+        beamInstancedMesh.setColorAt(tracerWrite, _color.setHex(TRACER_COLOR));
         activeTracers[tracerWrite] = tr;
         tracerWrite += 1;
       }
       activeTracers.length = tracerWrite;
-      tracerInstancedMesh.count = tracerWrite;
-      tracerInstancedMesh.instanceMatrix.needsUpdate = true;
 
       // 5b. Live Mortar Plasma Shells (synced from snapshot.projectiles, blended from GLB muzzle)
       let shellCount = 0;
-      const liveProjectileIds = new Set<string>();
+      liveProjectileIds.clear();
       for (const proj of snapshot.projectiles) {
         liveProjectileIds.add(proj.id);
         if (shellCount >= MAX_INSTANCED_MORTAR_SHELLS) break;
@@ -2937,7 +2907,8 @@ export function createBlockoutRenderer(
       mortarShellInstancedMesh.count = shellCount;
       mortarShellInstancedMesh.instanceMatrix.needsUpdate = true;
 
-      // 5c. Cryo-Arc Jagged Chain-Lightning Beams
+      // 5c. Cryo-Arc Jagged Chain-Lightning Beams, after the tracers
+      const cryoBase = tracerWrite;
       let cryoWrite = 0;
       for (let i = 0; i < activeCryoSegments.length; i += 1) {
         const seg = activeCryoSegments[i];
@@ -2951,15 +2922,15 @@ export function createBlockoutRenderer(
           seg.thicknessM * (0.5 + 0.5 * fade) * GAMEPLAY_OBJECT_SCALE,
           _mat4,
         );
-        cryoArcInstancedMesh.setMatrixAt(cryoWrite, _mat4);
+        beamInstancedMesh.setMatrixAt(cryoBase + cryoWrite, _mat4);
+        beamInstancedMesh.setColorAt(cryoBase + cryoWrite, _color.setHex(CRYO_COLOR));
         activeCryoSegments[cryoWrite] = seg;
         cryoWrite += 1;
       }
       activeCryoSegments.length = cryoWrite;
-      cryoArcInstancedMesh.count = cryoWrite;
-      cryoArcInstancedMesh.instanceMatrix.needsUpdate = true;
 
-      // 5d. Rail Sniper Piercing Beams
+      // 5d. Rail Sniper Piercing Beams, after the cryo links
+      const railBase = cryoBase + cryoWrite;
       let railWrite = 0;
       for (let i = 0; i < activeRailBeams.length; i += 1) {
         const beam = activeRailBeams[i];
@@ -2973,24 +2944,24 @@ export function createBlockoutRenderer(
           beam.thicknessM * (0.45 + 0.55 * fade) * GAMEPLAY_OBJECT_SCALE,
           _mat4,
         );
-        railBeamInstancedMesh.setMatrixAt(railWrite, _mat4);
+        beamInstancedMesh.setMatrixAt(railBase + railWrite, _mat4);
+        beamInstancedMesh.setColorAt(railBase + railWrite, _color.setHex(RAIL_COLOR));
         activeRailBeams[railWrite] = beam;
         railWrite += 1;
       }
       activeRailBeams.length = railWrite;
-      railBeamInstancedMesh.count = railWrite;
-      railBeamInstancedMesh.instanceMatrix.needsUpdate = true;
+      beamInstancedMesh.count = railBase + railWrite;
+      beamInstancedMesh.instanceMatrix.needsUpdate = true;
+      if (beamInstancedMesh.instanceColor) beamInstancedMesh.instanceColor.needsUpdate = true;
 
       vfx.tick(stepDt);
 
-      fxCounts = {
-        activeTracers: tracerWrite,
-        activeMortarShells: shellCount,
-        activeBlastSpheres: vfx.stats.activeBlasts,
-        activeCryoSegments: cryoWrite,
-        activeRailBeams: railWrite,
-        activeHpBars: hpBarIndex,
-      };
+      fxCounts.activeTracers = tracerWrite;
+      fxCounts.activeMortarShells = shellCount;
+      fxCounts.activeBlastSpheres = vfx.stats.activeBlasts;
+      fxCounts.activeCryoSegments = cryoWrite;
+      fxCounts.activeRailBeams = railWrite;
+      fxCounts.activeHpBars = hpBarIndex;
     },
 
     dispose() {
@@ -3021,10 +2992,8 @@ export function createBlockoutRenderer(
       }
       ownedMaterials.clear();
 
-      tracerInstancedMesh.dispose();
+      beamInstancedMesh.dispose();
       mortarShellInstancedMesh.dispose();
-      cryoArcInstancedMesh.dispose();
-      railBeamInstancedMesh.dispose();
       hpBgInstancedMesh.dispose();
       hpFillInstancedMesh.dispose();
       coreContactShadowMap.dispose();

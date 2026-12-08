@@ -390,9 +390,11 @@ describe('Phase 4 AAA Runtime Pipeline (P4-T1, P4-T2, P4-T3)', () => {
     const expectedMuzzle = new THREE.Vector3();
     cryoSocket?.getWorldPosition(expectedMuzzle);
 
-    expect(renderer.cryoArcInstancedMesh.count).toBeGreaterThanOrEqual(3);
+    // Cryo segments follow the tracers in the shared beam mesh.
+    const firstCryoSegment = renderer.fxCounts.activeTracers;
+    expect(renderer.fxCounts.activeCryoSegments).toBeGreaterThanOrEqual(3);
     const segMat = new THREE.Matrix4();
-    renderer.cryoArcInstancedMesh.getMatrixAt(0, segMat);
+    renderer.beamInstancedMesh.getMatrixAt(firstCryoSegment, segMat);
     const segCenter = new THREE.Vector3();
     const segQuat = new THREE.Quaternion();
     const segScale = new THREE.Vector3();
