@@ -935,8 +935,8 @@ try {
   record('xr-render-pass-order', renderOrderValid, ord);
 
   // The busiest frame of the whole session, not one sampled view: every draw three.js made for a
-  // stereo frame, shadow passes included. The frames in which the build wheel is still fanning open
-  // are counted apart, because every wedge carries its own outline until it lands.
+  // stereo frame, shadow passes included, in the frames where a wheel stands open and in the frames
+  // where one is still fanning open.
   const budget = await page.evaluate(() => window.__xrEmu.renderBudget);
   record(
     'xr-draw-call-budget',
@@ -945,7 +945,10 @@ try {
       xrCombatCapture.wheelOpenInBoss === true &&
       budget.steadyMaxCalls > 0 &&
       budget.steadyMaxCalls <= MAX_QUEST3_DRAW_CALLS &&
-      budget.steadyMaxTriangles <= MAX_QUEST3_TRIANGLES,
+      budget.steadyMaxTriangles <= MAX_QUEST3_TRIANGLES &&
+      budget.openingFrames > 0 &&
+      budget.openingMaxCalls <= MAX_QUEST3_DRAW_CALLS &&
+      budget.openingAtMax.triangles <= MAX_QUEST3_TRIANGLES,
     budget,
   );
 

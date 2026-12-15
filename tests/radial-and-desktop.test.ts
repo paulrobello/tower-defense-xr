@@ -628,7 +628,7 @@ describe('XR Radial Controls (Build Wheel, Turret Command Wheel, Grip Suppressio
     expect(released).toHaveLength(materials.size);
   });
 
-  it('draws one outline for the whole wheel once its wedges land, and one per wedge while they travel', () => {
+  it('draws one outline for the whole wheel while its wedges travel and once they land', () => {
     const scene = new THREE.Scene();
     const radial = createXrRadialControls({
       scene,
@@ -640,15 +640,18 @@ describe('XR Radial Controls (Build Wheel, Turret Command Wheel, Grip Suppressio
       handedness: 'right',
       position: new THREE.Vector3(0.25, 1.2, -0.2),
     });
-    const outlineState = (): { moving: number; settled: boolean } => {
-      const contents = scene.getObjectByName('radial-menu-contents');
-      let moving = 0;
-      let settled = false;
-      contents?.traverse((node) => {
-        if (node.name === 'radial-outline' && node.visible) moving += 1;
-        if (node.name === 'radial-outline-settled') settled = node.visible;
+    /** The outline's vertices, after checking that the wheel has the one and no wedge its own. */
+    const outlineVertices = (): number[] => {
+      const contents = scene.getObjectByName('radial-menu-contents') as THREE.Group;
+      const outlines: THREE.Object3D[] = [];
+      contents.traverse((node) => {
+        if (node.name === 'radial-outline') outlines.push(node);
       });
-      return { moving, settled };
+      expect(outlines).toHaveLength(1);
+      expect(outlines[0]?.parent).toBe(contents);
+      expect(outlines[0]?.visible).toBe(true);
+      const position = (outlines[0] as THREE.Mesh).geometry.getAttribute('position');
+      return Array.from(position.array as Float32Array);
     };
     const step = (stickClick: boolean): void => {
       right.setState({ stickClick });
@@ -660,19 +663,24 @@ describe('XR Radial Controls (Build Wheel, Turret Command Wheel, Grip Suppressio
     step(false);
 
     step(true);
-    // The opening animation runs with an outline on every wedge.
-    expect(outlineState()).toEqual({ moving: 6, settled: false });
+    const setOff = outlineVertices();
+    // The wedges travel, and the outline travels with them.
+    for (let frame = 0; frame < 20; frame += 1) step(false);
+    const travelling = outlineVertices();
+    expect(travelling).not.toEqual(setOff);
+
     t = settleRadialAnimation(radial, [right], t);
     expect(radial.interactive).toBe(true);
-    expect(outlineState()).toEqual({ moving: 0, settled: true });
+    const landed = outlineVertices();
+    expect(landed).not.toEqual(travelling);
 
-    // Another click closes it. The wedges hold still while it closes, so the outline stays one mesh.
+    // Another click closes it. The wedges hold still while it closes, and so does the outline.
     step(false);
     step(true);
     expect(radial.isOpen).toBe(false);
     step(false);
     expect(radial.isOpen).toBe(false);
-    expect(outlineState()).toEqual({ moving: 0, settled: true });
+    expect(outlineVertices()).toEqual(landed);
     t = settleRadialAnimation(radial, [right], t, 3, 100);
     radial.dispose();
   });

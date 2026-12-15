@@ -12,8 +12,8 @@
     foveationWrites: [],
     passes: [],
     // The busiest frames rendered while presenting, counted the way three.js reports a stereo frame.
-    // `steady` leaves out the frames in which a radial wheel is fanning open, when every wedge
-    // still carries its own outline; `opening` holds those.
+    // `steady` leaves out the frames in which a radial wheel is fanning open; `opening` holds
+    // those. Each peak lists what that frame drew, per object.
     renderBudget: {
       frames: 0,
       steadyMaxCalls: 0,
@@ -141,9 +141,31 @@
     };
   };
 
+  /** An object and its ancestors, nearest first: `Mesh:name < Group:name < Group`. */
+  const ownerChain = (object, depth) => {
+    const names = [];
+    for (let node = object; node && names.length < depth; node = node.parent) {
+      names.push(`${node.type}${node.name ? `:${node.name}` : ''}`);
+    }
+    return names.join(' < ');
+  };
+
   probe.wrapRender = (renderer) => {
     if (!renderer || renderer.__xrEmuWrapped) return;
     renderer.__xrEmuWrapped = true;
+    // What the frame drew, per object, counted the way three.js counts its draw calls. An object
+    // with nothing to draw, such as an instanced mesh with no instances, adds nothing.
+    const tally = new Map();
+    const renderBufferDirect = renderer.renderBufferDirect;
+    renderer.renderBufferDirect = function (...args) {
+      const owner = ownerChain(args[4], 4);
+      const before = renderer.info.render.calls;
+      const result = renderBufferDirect.apply(this, args);
+      const drawn = renderer.info.render.calls - before;
+      if (drawn > 0) tally.set(owner, (tally.get(owner) ?? 0) + drawn);
+      return result;
+    };
+    const mostDrawn = () => Object.fromEntries([...tally].sort((a, b) => b[1] - a[1]));
     const render = renderer.render.bind(renderer);
     renderer.render = (scene, camera) => {
       if (renderer.xr.isPresenting) {
@@ -155,6 +177,7 @@
         });
         if (probe.passes.length > 400) probe.passes.splice(0, 200);
       }
+      tally.clear();
       const result = render(scene, camera);
       if (renderer.xr.isPresenting) {
         // three.js clears its counters at the start of a render, so after it they hold the frame
@@ -167,13 +190,17 @@
           budget.openingFrames += 1;
           if (calls > budget.openingMaxCalls) {
             budget.openingMaxCalls = calls;
-            budget.openingAtMax = { frame: probe.frameIndex, triangles };
+            budget.openingAtMax = { frame: probe.frameIndex, triangles, draws: mostDrawn() };
           }
           return result;
         }
         if (calls > budget.steadyMaxCalls) {
           budget.steadyMaxCalls = calls;
-          budget.steadyAtMax = { frame: probe.frameIndex, ...probe.describeView() };
+          budget.steadyAtMax = {
+            frame: probe.frameIndex,
+            ...probe.describeView(),
+            draws: mostDrawn(),
+          };
         }
         if (triangles > budget.steadyMaxTriangles) budget.steadyMaxTriangles = triangles;
       }
@@ -230,11 +257,7 @@
     const renderBufferDirect = renderer.renderBufferDirect;
     renderer.renderBufferDirect = function (...args) {
       probe.countVfxDraw(args[4]);
-      const names = [];
-      for (let node = args[4]; node && names.length < 3; node = node.parent) {
-        names.push(`${node.type}${node.name ? `:${node.name}` : ''}`);
-      }
-      probe.uploadOwner = names.join(' < ');
+      probe.uploadOwner = ownerChain(args[4], 3);
       // three.js uploads an object's attributes when it is first projected for a render, just
       // before its first draw, so the objects first drawn in a frame are the ones it uploaded.
       if (!probe.drawnObjects.has(args[4])) {

@@ -34,6 +34,8 @@ function brushedSurface(): THREE.DataTexture {
 }
 
 const ICON_SIZE = 0.068;
+/** How far the outline floats above its wedge. */
+const OUTLINE_LIFT = 0.001;
 
 interface Wedge {
   readonly fill: THREE.MeshBasicMaterial;
@@ -90,7 +92,7 @@ export function skinRadialMenu(
     if (!(label instanceof THREE.Mesh) || !fill) continue;
     const outline = group.getObjectByName('radial-outline');
     if (outline) {
-      outline.position.z = 0.001;
+      outline.position.z = OUTLINE_LIFT;
       outline.renderOrder = 1;
       const outlineMaterial = (outline as THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>)
         .material;
@@ -187,53 +189,65 @@ export function skinRadialMenu(
       wedge.icon = iconName;
     });
   }
-  // Once the wheel has opened its wedges stand still, and they hold still while it closes, so
-  // the outline that followed each wedge can be one mesh there: a draw per wedge becomes one for
-  // the wheel. While the wedges travel, each keeps its own.
-  const movingOutlines: THREE.Mesh[] = [];
-  const settledPositions: number[] = [];
+  // The outline of the whole wheel is one mesh in every frame. A mesh per wedge costs a draw per
+  // wedge an eye for as long as they travel, so while they move its vertices follow them.
+  interface OutlinePart {
+    /** The wedge, or the Cancel disc, that the outline belongs to. */
+    readonly owner: THREE.Object3D;
+    /** The toolkit's outline vertices in their wedge's space, in draw order. */
+    readonly local: Float32Array;
+  }
+  const parts: OutlinePart[] = [];
+  // Where every outline vertex rests once the wheel has opened, in the same order.
+  const restPose: number[] = [];
   let outlineMaterial: THREE.MeshBasicMaterial | null = null;
+  const toolkitOutlines: THREE.Mesh[] = [];
   contents?.traverse((node) => {
-    if (node.name !== 'radial-outline' || !(node instanceof THREE.Mesh)) return;
-    const outline = node as THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
-    movingOutlines.push(outline);
-    outlineMaterial ??= outline.material;
-    // Where the toolkit leaves the wedge once it has opened. The Cancel disc stays at the centre.
-    const wedge = outline.parent as THREE.Group;
-    const turn = ((wedge.userData.finalAngle as number | undefined) ?? Math.PI / 2) - Math.PI / 2;
-    const [offsetX, offsetY] = (wedge.userData.finalPosition as [number, number] | undefined) ?? [
+    if (node.name === 'radial-outline' && node instanceof THREE.Mesh) toolkitOutlines.push(node);
+  });
+  for (const node of toolkitOutlines) {
+    const toolkitOutline = node as THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
+    outlineMaterial ??= toolkitOutline.material;
+    const owner = toolkitOutline.parent as THREE.Group;
+    // Where the toolkit leaves its wedge once the wheel has opened. The Cancel disc stays at the
+    // centre.
+    const turn = ((owner.userData.finalAngle as number | undefined) ?? Math.PI / 2) - Math.PI / 2;
+    const [offsetX, offsetY] = (owner.userData.finalPosition as [number, number] | undefined) ?? [
       0, 0,
     ];
     const cos = Math.cos(turn);
     const sin = Math.sin(turn);
-    const source = outline.geometry.getAttribute('position');
-    const index = outline.geometry.getIndex();
+    const source = toolkitOutline.geometry.getAttribute('position');
+    const index = toolkitOutline.geometry.getIndex();
     const count = index ? index.count : source.count;
+    const local = new Float32Array(count * 2);
     for (let i = 0; i < count; i += 1) {
       const vertex = index ? index.getX(i) : i;
       const x = source.getX(vertex);
       const y = source.getY(vertex);
-      settledPositions.push(offsetX + x * cos - y * sin, offsetY + x * sin + y * cos, 0);
+      local[i * 2] = x;
+      local[i * 2 + 1] = y;
+      restPose.push(offsetX + x * cos - y * sin, offsetY + x * sin + y * cos, 0);
     }
-  });
-  const settledOutline =
-    movingOutlines.length > 0 && outlineMaterial
-      ? new THREE.Mesh(new THREE.BufferGeometry(), outlineMaterial)
-      : null;
-  let outlineSettled = false;
-  if (settledOutline) {
-    settledOutline.geometry.setAttribute(
-      'position',
-      new THREE.Float32BufferAttribute(settledPositions, 3),
-    );
-    settledOutline.geometry.computeBoundingBox();
-    geometries.push(settledOutline.geometry);
-    settledOutline.name = 'radial-outline-settled';
-    settledOutline.position.z = 0.001;
-    settledOutline.renderOrder = 1;
-    settledOutline.raycast = noHit;
-    settledOutline.visible = false;
-    contents?.add(settledOutline);
+    parts.push({ owner, local });
+    toolkitOutline.removeFromParent();
+  }
+  const position = new THREE.Float32BufferAttribute(restPose, 3);
+  const resting = new Float32Array(restPose);
+  let outline: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial> | null = null;
+  let atRest = true;
+  if (parts.length > 0 && outlineMaterial) {
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', position);
+    geometries.push(geometry);
+    outline = new THREE.Mesh(geometry, outlineMaterial);
+    outline.name = 'radial-outline';
+    outline.position.z = OUTLINE_LIFT;
+    outline.renderOrder = 1;
+    // Its vertices move while its wedges travel, so bounds taken once could not hold them.
+    outline.frustumCulled = false;
+    outline.raycast = noHit;
+    contents?.add(outline);
   }
 
   function updateItems(nextItems: readonly RadialItemDescriptor[]): void {
@@ -283,10 +297,32 @@ export function skinRadialMenu(
     },
     /** True while its wedges hold still; false while they travel. */
     setSettled(open: boolean) {
-      if (open === outlineSettled || !settledOutline) return;
-      outlineSettled = open;
-      settledOutline.visible = open;
-      for (const outline of movingOutlines) outline.visible = !open;
+      if (!outline) return;
+      if (open) {
+        if (atRest) return;
+        position.copyArray(resting);
+      } else {
+        let vertex = 0;
+        for (const { owner, local } of parts) {
+          // The toolkit moves its wedges through position, rotation and scale, and updates their
+          // matrices only when it renders, after this.
+          owner.updateMatrix();
+          const e = owner.matrix.elements;
+          // Depth counts even without a depth test: a wedge a few millimetres nearer projects
+          // about a pixel further out, so the outline keeps the depth its wedge gives it.
+          for (let i = 0; i < local.length; i += 2) {
+            position.setXYZ(
+              vertex,
+              e[0] * local[i] + e[4] * local[i + 1] + e[12],
+              e[1] * local[i] + e[5] * local[i + 1] + e[13],
+              e[10] * OUTLINE_LIFT + e[14] - OUTLINE_LIFT,
+            );
+            vertex += 1;
+          }
+        }
+      }
+      atRest = open;
+      position.needsUpdate = true;
     },
     applyDisabled() {
       for (const wedge of wedges.values()) {

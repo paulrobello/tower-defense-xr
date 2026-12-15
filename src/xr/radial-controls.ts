@@ -741,20 +741,17 @@ export function createXrRadialControls(options: XrRadialControlsOptions): XrRadi
     camera.getWorldPosition(root.position);
     root.position.add(camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(0.6));
     camera.getWorldQuaternion(root.quaternion);
-    for (const { menu: stagedMenu, skin: stagedSkin } of staged) {
+    for (const { menu: stagedMenu } of staged) {
       root.add(stagedMenu.root);
       stagedMenu.root.visible = true;
-      // Shown as it stands open, so the veil also uploads and compiles the settled outline.
-      stagedSkin.setSettled(true);
     }
     return {
       // Label text is shaped after it is first drawn, so wait for it while the wheels are up.
       settle: () => waitForLabels(staged.map(({ menu: stagedMenu }) => stagedMenu.root)),
       unstage() {
-        for (const { menu: stagedMenu, skin: stagedSkin } of staged) {
+        for (const { menu: stagedMenu } of staged) {
           stagedMenu.root.visible = false;
           stagedMenu.root.removeFromParent();
-          stagedSkin.setSettled(false);
         }
       },
     };
@@ -988,10 +985,10 @@ export function createXrRadialControls(options: XrRadialControlsOptions): XrRadi
       previousTimeMs = timeMs;
 
       menu?.update(dtSec);
-      // The wedges only travel while the wheel opens. Once it stands open, and while it closes,
-      // they hold still and share one outline.
+      // The wedges only travel while the wheel opens, and the outline follows them there. Once it
+      // stands open, and while it closes, they hold still and the outline rests with them.
       const wedgesTravel = menu?.isOpen === true && menu?.interactive !== true;
-      skin?.setSettled(menu?.root.visible === true && !wedgesTravel);
+      skin?.setSettled(!wedgesTravel);
       panelModal = busy;
       rayCells.clear();
       panelRayHits.clear();

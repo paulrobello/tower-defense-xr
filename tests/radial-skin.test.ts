@@ -162,70 +162,118 @@ describe('radial skin outlines', () => {
   });
 });
 
-describe('radial skin settled outlines', () => {
+describe('radial skin outline', () => {
   const threeItems = [
     { id: 'turret:upgrade' as RadialActionId, label: 'Upgrade' },
     { id: 'turret:sell' as RadialActionId, label: 'Sell' },
     { id: 'turret:priority' as RadialActionId, label: 'Priority' },
   ];
 
-  it('draws the outlines as one mesh once the wheel has opened, and one per wedge while it moves', () => {
+  const sorted = (vertices: number[][]): number[] =>
+    vertices.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]).flat();
+
+  /** Every vertex of the toolkit's outlines, sorted, where the wedge that owns each one stands now. */
+  const outlineVertices = (owned: [THREE.Group, THREE.Mesh][]): number[] => {
+    const vertices: number[][] = [];
+    const corner = new THREE.Vector3();
+    for (const [wedge, outline] of owned) {
+      wedge.updateMatrix();
+      const source = outline.geometry.getAttribute('position');
+      const index = outline.geometry.getIndex();
+      // The skin lifts a toolkit outline a millimetre above its wedge, and the shared outline
+      // mesh sits at that height, so the wedge's own depth is what is left for a vertex.
+      const lift = outline.position.z;
+      for (let i = 0; i < (index ? index.count : source.count); i += 1) {
+        const vertex = index ? index.getX(i) : i;
+        corner.set(source.getX(vertex), source.getY(vertex), 0).applyMatrix4(wedge.matrix);
+        vertices.push([corner.x, corner.y, corner.z + lift * wedge.scale.z - lift]);
+      }
+    }
+    return sorted(vertices);
+  };
+  const drawnVertices = (outline: THREE.Mesh): number[] => {
+    const position = outline.geometry.getAttribute('position');
+    return sorted(
+      Array.from({ length: position.count }, (_, i) => [
+        position.getX(i),
+        position.getY(i),
+        position.getZ(i),
+      ]),
+    );
+  };
+  const expectSamePlace = (actual: number[], expected: number[]): void => {
+    expect(actual).toHaveLength(expected.length);
+    // The outline keeps its vertices as float32.
+    for (let i = 0; i < actual.length; i += 1) {
+      expect(actual[i]).toBeCloseTo(expected[i], 6);
+    }
+  };
+
+  it('draws the outlines of every wedge as one mesh, and moves it with them while they travel', () => {
     const menu = createRadialMenu<RadialActionId>({
       items: threeItems,
       theme: BASTION_RADIAL_THEME,
     });
-    const skin = skinRadialMenu(menu.root, [item('Upgrade\n100 CR', false)], atlas);
     const contents = menu.root.getObjectByName('radial-menu-contents') as THREE.Group;
-    const outlines: THREE.Mesh[] = [];
+    // The toolkit gives the Cancel disc and every wedge an outline of their own.
+    const owned: [THREE.Group, THREE.Mesh][] = [];
     contents.traverse((node) => {
-      if (node.name === 'radial-outline') outlines.push(node as THREE.Mesh);
-    });
-    const merged = contents.getObjectByName('radial-outline-settled') as THREE.Mesh;
-    expect(outlines).toHaveLength(4);
-    expect(merged).toBeDefined();
-
-    // Moving wedges carry their own outline.
-    expect(outlines.every((outline) => outline.visible)).toBe(true);
-    expect(merged.visible).toBe(false);
-
-    skin.setSettled(true);
-    expect(merged.visible).toBe(true);
-    expect(outlines.every((outline) => !outline.visible)).toBe(true);
-
-    skin.setSettled(false);
-    expect(merged.visible).toBe(false);
-    expect(outlines.every((outline) => outline.visible)).toBe(true);
-
-    // The same look: the toolkit's outline material, and every outline where its wedge ends up.
-    expect(merged.material).toBe(outlines[0]?.material);
-    const corner = new THREE.Vector3();
-    const settled = new THREE.Box3();
-    for (const outline of outlines) {
-      const wedge = outline.parent as THREE.Group;
-      const [x, y] = (wedge.userData.finalPosition as [number, number] | undefined) ?? [0, 0];
-      // The toolkit's open pose: at its final place, turned to its final angle, at full size.
-      wedge.position.set(x, y, 0);
-      wedge.rotation.set(
-        0,
-        0,
-        ((wedge.userData.finalAngle as number | undefined) ?? Math.PI / 2) - Math.PI / 2,
-      );
-      wedge.scale.setScalar(1);
-      wedge.updateMatrix();
-      // Every vertex of the outline, where the toolkit leaves its wedge.
-      const source = outline.geometry.getAttribute('position');
-      const index = outline.geometry.getIndex();
-      for (let i = 0; i < (index ? index.count : source.count); i += 1) {
-        const vertex = index ? index.getX(i) : i;
-        settled.expandByPoint(
-          corner.set(source.getX(vertex), source.getY(vertex), 0).applyMatrix4(wedge.matrix),
-        );
+      if (node.name === 'radial-outline') {
+        owned.push([node.parent as THREE.Group, node as THREE.Mesh]);
       }
+    });
+    expect(owned).toHaveLength(4);
+    const toolkitOutline = owned[0]?.[1] as THREE.Mesh;
+    const standOpen = (): void => {
+      for (const [wedge] of owned) {
+        if (wedge.userData.radialAction === 'cancel') {
+          wedge.position.set(0, 0, 0);
+          wedge.scale.setScalar(1);
+          continue;
+        }
+        const [x, y] = (wedge.userData.finalPosition as [number, number] | undefined) ?? [0, 0];
+        // The toolkit's open pose: at its final place, turned to its final angle, at full size.
+        wedge.position.set(x, y, 0);
+        wedge.rotation.set(
+          0,
+          0,
+          ((wedge.userData.finalAngle as number | undefined) ?? Math.PI / 2) - Math.PI / 2,
+        );
+        wedge.scale.setScalar(1);
+      }
+    };
+
+    const skin = skinRadialMenu(menu.root, [item('Upgrade\n100 CR', false)], atlas);
+
+    // One mesh stands in for all of them, with the toolkit's outline material.
+    const outline = contents.getObjectByName('radial-outline') as THREE.Mesh;
+    expect(outline.parent).toBe(contents);
+    expect(outline.visible).toBe(true);
+    expect(outline.material).toBe(toolkitOutline.material);
+    for (const [, own] of owned) expect(own.parent).toBeNull();
+
+    // At rest, every vertex lies where its wedge ends up once the wheel has opened.
+    standOpen();
+    const atRest = outlineVertices(owned);
+    const position = outline.geometry.getAttribute('position') as THREE.BufferAttribute;
+    expectSamePlace(drawnVertices(outline), atRest);
+
+    // While the wedges travel the outline follows them, their depth included, and each frame's
+    // place is uploaded.
+    for (const [index, [wedge]] of owned.entries()) {
+      wedge.position.set(0.02 * index, -0.1 + 0.01 * index, 0.003 * index);
+      wedge.rotation.set(0, 0, -1.2 + 0.3 * index);
+      wedge.scale.setScalar(0.3 + 0.1 * index);
     }
-    expect(merged.geometry.boundingBox?.min.x).toBeCloseTo(settled.min.x, 6);
-    expect(merged.geometry.boundingBox?.max.x).toBeCloseTo(settled.max.x, 6);
-    expect(merged.geometry.boundingBox?.min.y).toBeCloseTo(settled.min.y, 6);
-    expect(merged.geometry.boundingBox?.max.y).toBeCloseTo(settled.max.y, 6);
+    const version = position.version;
+    skin.setSettled(false);
+    expectSamePlace(drawnVertices(outline), outlineVertices(owned));
+    expect(position.version).toBe(version + 1);
+
+    // Once they hold still, the outline is back where they stop.
+    skin.setSettled(true);
+    expectSamePlace(drawnVertices(outline), atRest);
+    expect(position.version).toBe(version + 2);
     skin.dispose();
     menu.dispose();
   });
