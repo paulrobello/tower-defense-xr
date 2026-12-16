@@ -2345,6 +2345,95 @@ try {
       assault,
     );
 
+    // A Quest recenter moves the reference origin. The game stays in the room: the head and the
+    // controllers read where they did, so an untouched aim still selects the same turret.
+    const recenter = await page.evaluate(async () => {
+      const app = window.__riftBastionApp;
+      const emu = window.__xrEmu;
+      const controls = window.__p1Helpers;
+      const { device, frames } = emu;
+      const target = app.placement.placedTurrets[0];
+      if (!target) return { error: 'no placed turret to aim at' };
+      const camera = app.shell.renderer.xr.getCamera();
+      const mission = () =>
+        JSON.stringify([
+          app.calibration.coreAnchor.position,
+          app.calibration.portalAnchors.map((portal) => [portal.id, portal.position]),
+          app.sim.getState().portals.map((portal) => [portal.id, portal.position]),
+          app.placement.placedTurrets.map((turret) => [turret.id, turret.position]),
+        ]);
+      const head = () => {
+        const e = camera.matrixWorld.elements;
+        return [e[12], e[13], e[14]];
+      };
+      const pull = async () => {
+        await controls.pressButton('right', 'trigger', 2, 3);
+        await frames(3);
+        const picked = app.turretInspector.turret?.id ?? null;
+        // The Y button closes whatever panel the press opened.
+        await controls.pressButton('left', 'y-button', 2, 3);
+        await frames(3);
+        return picked;
+      };
+      // The hands stay in this pose for the whole check, as a player's would.
+      controls.aimController(
+        'right',
+        {
+          x: device.position.x + 0.2,
+          y: device.position.y - 0.23,
+          z: device.position.z,
+        },
+        {
+          x: target.position.x + target.normal.x * 0.054,
+          y: target.position.y + target.normal.y * 0.054,
+          z: target.position.z + target.normal.z * 0.054,
+        },
+      );
+      await controls.pressButton('left', 'y-button', 2, 3);
+      await frames(3);
+      const before = { picked: await pull(), mission: mission(), head: head() };
+
+      const origin = await emu.recenterReferenceOrigin({
+        x: 0.8,
+        y: 0.1,
+        z: -0.4,
+        yaw: (35 * Math.PI) / 180,
+      });
+      await frames(4);
+      const after = { picked: await pull(), mission: mission(), head: head() };
+      const headShift = Math.hypot(
+        after.head[0] - before.head[0],
+        after.head[1] - before.head[1],
+        after.head[2] - before.head[2],
+      );
+      return {
+        target: target.id,
+        originMoved:
+          origin.before && origin.after
+            ? Math.hypot(
+                origin.after.x - origin.before.x,
+                origin.after.y - origin.before.y,
+                origin.after.z - origin.before.z,
+              )
+            : null,
+        rebases: app.shell.xr.state.referenceRebases,
+        headShift,
+        missionUnchanged: after.mission === before.mission,
+        pickedBefore: before.picked,
+        pickedAfter: after.picked,
+      };
+    });
+    record(
+      'xr-recenter-keeps-the-world',
+      recenter.originMoved > 0.5 &&
+        recenter.rebases === 1 &&
+        recenter.missionUnchanged &&
+        recenter.headShift < 1e-3 &&
+        recenter.pickedBefore === recenter.target &&
+        recenter.pickedAfter === recenter.target,
+      recenter,
+    );
+
     // Clean XR session exit
     await page.evaluate(() => window.__riftBastionApp?.shell.xr.exit());
     await page.waitForFunction(

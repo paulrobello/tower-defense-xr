@@ -1,4 +1,4 @@
-import type * as THREE from 'three';
+import * as THREE from 'three';
 import { describe, expect, it, vi } from 'vitest';
 import {
   AR_OPTIONAL_FEATURES,
@@ -14,7 +14,47 @@ import {
   type XrSessionManagerOptions,
 } from '../src/xr/session.ts';
 
-class FakeReferenceSpace extends EventTarget {}
+/** happy-dom has no WebXR, so the one platform class the session builds is provided here. */
+class FakeXRRigidTransform {
+  readonly position: { x: number; y: number; z: number };
+  readonly orientation: { x: number; y: number; z: number; w: number };
+  readonly matrix: THREE.Matrix4;
+
+  constructor(
+    position: { x: number; y: number; z: number },
+    orientation: { x: number; y: number; z: number; w: number } = { x: 0, y: 0, z: 0, w: 1 },
+  ) {
+    this.position = position;
+    this.orientation = orientation;
+    this.matrix = new THREE.Matrix4().compose(
+      new THREE.Vector3(position.x, position.y, position.z),
+      new THREE.Quaternion(orientation.x, orientation.y, orientation.z, orientation.w),
+      new THREE.Vector3(1, 1, 1),
+    );
+  }
+}
+
+vi.stubGlobal('XRRigidTransform', FakeXRRigidTransform);
+
+class FakeReferenceSpace extends EventTarget {
+  readonly parent: FakeReferenceSpace | null;
+  readonly offset: THREE.Matrix4;
+
+  constructor(parent: FakeReferenceSpace | null = null, offset?: THREE.Matrix4) {
+    super();
+    this.parent = parent;
+    this.offset = offset ?? new THREE.Matrix4();
+  }
+
+  getOffsetReferenceSpace(transform: XRRigidTransform): FakeReferenceSpace {
+    return new FakeReferenceSpace(this, (transform as unknown as FakeXRRigidTransform).matrix);
+  }
+
+  /** Reference space to the physical world. The base space follows the headset's origin. */
+  toWorld(origin: THREE.Matrix4): THREE.Matrix4 {
+    return this.parent ? this.parent.toWorld(origin).multiply(this.offset) : origin.clone();
+  }
+}
 
 class FakeSession extends EventTarget {
   ended = false;
@@ -42,6 +82,7 @@ interface Harness {
     setReferenceSpaceType: ReturnType<typeof vi.fn>;
     setSession: ReturnType<typeof vi.fn>;
     getReferenceSpace: () => FakeReferenceSpace | null;
+    setReferenceSpace: ReturnType<typeof vi.fn>;
     setFoveation: ReturnType<typeof vi.fn>;
     setFramebufferScaleFactor: ReturnType<typeof vi.fn>;
   };
@@ -69,6 +110,7 @@ function createHarness(configure: (session: FakeSession) => void = () => {}): Ha
       });
     }),
     getReferenceSpace: () => reference,
+    setReferenceSpace: vi.fn(),
     setFoveation: vi.fn(),
     setFramebufferScaleFactor: vi.fn(),
   };
@@ -391,6 +433,105 @@ describe('XR session manager frame rate', () => {
     await xr.enter();
     expect(await xr.frameRateNegotiation).toBeNull();
     expect(xr.state.negotiatedFrameRate).toBeNull();
+  });
+});
+
+describe('XR session manager across a headset recenter', () => {
+  function placed(x: number, y: number, z: number, turn = 0): THREE.Matrix4 {
+    return new THREE.Matrix4().compose(
+      new THREE.Vector3(x, y, z),
+      new THREE.Quaternion().setFromAxisAngle(
+        new THREE.Vector3(0, 1, 0),
+        THREE.MathUtils.degToRad(turn),
+      ),
+      new THREE.Vector3(1, 1, 1),
+    );
+  }
+
+  function toTransform(matrix: THREE.Matrix4): XRRigidTransform {
+    const position = new THREE.Vector3();
+    const orientation = new THREE.Quaternion();
+    matrix.decompose(position, orientation, new THREE.Vector3());
+    return new XRRigidTransform(
+      { x: position.x, y: position.y, z: position.z },
+      { x: orientation.x, y: orientation.y, z: orientation.z, w: orientation.w },
+    );
+  }
+
+  /** A frame over one world-locked plane. A headset recenter moves `world.origin`. */
+  function trackedFrame(
+    world: { origin: THREE.Matrix4 },
+    plane: THREE.Matrix4,
+    viewer: THREE.Matrix4,
+    // The runtime keeps one space object for a plane for as long as it tracks it.
+    planeSpace: object = {},
+  ) {
+    const pose = (reference: FakeReferenceSpace, spaceMatrix: THREE.Matrix4) => ({
+      transform: toTransform(reference.toWorld(world.origin).invert().multiply(spaceMatrix)),
+    });
+    return {
+      worldInformation: { planes: new Set([{ planeSpace }]) },
+      getPose: vi.fn((space: object, reference: FakeReferenceSpace) =>
+        space === planeSpace ? pose(reference, plane) : null,
+      ),
+      getViewerPose: vi.fn((reference: FakeReferenceSpace) => pose(reference, viewer)),
+    };
+  }
+
+  it('keeps reading poses in the game frame after the recenter moves the origin', async () => {
+    const harness = createHarness();
+    const xr = manager(harness);
+    await xr.enter();
+    await xr.frameRateNegotiation;
+    const base = xr.reference as unknown as FakeReferenceSpace;
+    const world = { origin: placed(0, 0, 0) };
+    const plane = placed(2, 1.2, -3, 10);
+    const viewer = placed(0.3, 1.6, 0.5, 20);
+    const planeSpace = {};
+
+    xr.update(trackedFrame(world, plane, viewer, planeSpace) as unknown as XRFrame);
+    expect(xr.reference).toBe(base);
+
+    world.origin = placed(0.8, 0, -0.4, 35);
+    const frame = trackedFrame(world, plane, viewer, planeSpace);
+    const pose = xr.update(frame as unknown as XRFrame) as XRViewerPose;
+    const rebased = xr.reference as unknown as FakeReferenceSpace;
+
+    expect(rebased).not.toBe(base);
+    expect(harness.rendererXr.setReferenceSpace).toHaveBeenCalledTimes(1);
+    expect(harness.rendererXr.setReferenceSpace).toHaveBeenCalledWith(rebased);
+    expect(frame.getViewerPose).toHaveBeenLastCalledWith(rebased);
+    // The player did not move, so the viewer reads where it did before the recenter.
+    expect(pose.transform.position.x).toBeCloseTo(0.3, 5);
+    expect(pose.transform.position.y).toBeCloseTo(1.6, 5);
+    expect(pose.transform.position.z).toBeCloseTo(0.5, 5);
+  });
+
+  it('starts the next session from the headset reference space', async () => {
+    const harness = createHarness();
+    const xr = manager(harness);
+    await xr.enter();
+    await xr.frameRateNegotiation;
+    const world = { origin: placed(0, 0, 0) };
+    const plane = placed(2, 1.2, -3);
+    const viewer = placed(0, 1.6, 0);
+    const planeSpace = {};
+    xr.update(trackedFrame(world, plane, viewer, planeSpace) as unknown as XRFrame);
+    world.origin = placed(0.8, 0, -0.4, 35);
+    xr.update(trackedFrame(world, plane, viewer, planeSpace) as unknown as XRFrame);
+    expect(harness.rendererXr.setReferenceSpace).toHaveBeenCalledTimes(1);
+
+    await harness.sessions[0].end();
+    await xr.enter();
+    await xr.frameRateNegotiation;
+    expect(xr.reference).toBe(harness.rendererXr.getReferenceSpace());
+
+    // The new session's first reading arms the lock without a rebase.
+    const fresh = { origin: placed(0, 0, 0) };
+    xr.update(trackedFrame(fresh, plane, viewer, planeSpace) as unknown as XRFrame);
+    fresh.origin = placed(-0.5, 0.2, 1.1, -60);
+    xr.update(trackedFrame(fresh, plane, viewer, planeSpace) as unknown as XRFrame);
+    expect(harness.rendererXr.setReferenceSpace).toHaveBeenCalledTimes(2);
   });
 });
 

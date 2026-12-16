@@ -530,4 +530,66 @@
       };
       session.requestAnimationFrame(step);
     });
+
+  /** Head position on the next XR frame, read in the given reference space. */
+  probe.headPositionIn = (space) =>
+    new Promise((done) => {
+      const session = probe.session?.session;
+      if (!session || probe.session.ended) {
+        done(null);
+        return;
+      }
+      session.requestAnimationFrame((_time, frame) => {
+        const transform = frame.getViewerPose(space)?.transform;
+        done(
+          transform
+            ? { x: transform.position.x, y: transform.position.y, z: transform.position.z }
+            : null,
+        );
+      });
+    });
+
+  // Column-major 4x4, as gl-matrix and Three.js keep it: a turn of `yaw` about +Y with the
+  // translation in the last column.
+  const originMove = (x, y, z, yaw) => {
+    const c = Math.cos(yaw);
+    const s = Math.sin(yaw);
+    return [c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, x, y, z, 1];
+  };
+  const premultiply = (move, matrix) => {
+    const product = new Array(16);
+    for (let column = 0; column < 4; column += 1) {
+      for (let row = 0; row < 4; row += 1) {
+        let sum = 0;
+        for (let k = 0; k < 4; k += 1) sum += move[k * 4 + row] * matrix[column * 4 + k];
+        product[column * 4 + row] = sum;
+      }
+    }
+    for (let i = 0; i < 16; i += 1) matrix[i] = product[i];
+  };
+
+  /**
+   * Moves the headset's own reference origin the way a Quest recenter does: `x`, `y`, `z` metres
+   * and `yaw` radians. The head and the controllers then read at new poses in that space. The
+   * emulator has no recenter, so the move is written into the space record its runtime keeps on
+   * the reference space Three.js renders in, which must still be the headset's own. Resolves with
+   * the head's position in that space before and after the move.
+   */
+  probe.recenterReferenceOrigin = async ({ x = 0, y = 0, z = 0, yaw = 0 } = {}) => {
+    if (!probe.headsetReference) {
+      probe.headsetReference = probe.renderers[0]?.xr.getReferenceSpace() ?? null;
+    }
+    const space = probe.headsetReference;
+    if (!space) throw new Error('no headset reference space to move');
+    const record = Object.getOwnPropertySymbols(space)
+      .map((symbol) => space[symbol])
+      .find((value) => value !== null && typeof value === 'object' && 'offsetMatrix' in value);
+    if (!record) throw new Error('the emulator reference space has no space record');
+
+    const before = await probe.headPositionIn(space);
+    premultiply(originMove(x, y, z, yaw), record.offsetMatrix);
+    space.dispatchEvent(new window.XRReferenceSpaceEvent('reset', { referenceSpace: space }));
+    const after = await probe.headPositionIn(space);
+    return { before, after };
+  };
 })();

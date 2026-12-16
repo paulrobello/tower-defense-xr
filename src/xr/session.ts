@@ -8,10 +8,12 @@
  *   which can overwrite a late session-start write);
  * - 72 Hz is requested via `session.updateTargetFrameRate` and the rate the session actually
  *   reports is read back before anyone judges frames against a budget;
- * - one shared, deduplicated entry request with a clearable error state.
+ * - one shared, deduplicated entry request with a clearable error state;
+ * - poses stay in the frame the session started in across a headset recenter (`world-lock.ts`).
  */
 import { createXrSession, nearestFrameRate, type XrSession } from '@par/xr-workspace';
 import type * as THREE from 'three';
+import { createWorldLock } from './world-lock.ts';
 
 export const XR_MODE: XRSessionMode = 'immersive-ar';
 export const AR_OPTIONAL_FEATURES = [
@@ -61,6 +63,8 @@ export interface XrManagerState {
   /** Non-fatal frame-rate request failure, if any. */
   frameRateError: string | null;
   enabledFeatures: readonly string[];
+  /** Times this session's reference space was rebased after the headset moved its origin. */
+  referenceRebases: number;
 }
 
 export type XrStateListener = (state: Readonly<XrManagerState>) => void;
@@ -87,6 +91,10 @@ export interface XrSessionManagerOptions {
 export interface XrSessionManager {
   readonly state: Readonly<XrManagerState>;
   readonly session: XRSession | null;
+  /**
+   * Space every pose is read in. It is the headset's own reference space until a recenter moves
+   * that origin, then an offset of it that keeps the game in the frame it started in.
+   */
   readonly reference: XRReferenceSpace | null;
   readonly presenting: boolean;
   /** Resolves with the negotiated rate of the current session once its request settles. */
@@ -102,7 +110,10 @@ export interface XrSessionManager {
   /** Stores the scale for the next XR entry. Returns `true` when it applies only on re-entry. */
   setFramebufferScale(scale: number): boolean;
   setFoveation(level: number): void;
-  /** Call once per XR frame: re-asserts foveation and returns the viewer pose. */
+  /**
+   * Call once per XR frame, before anything reads a pose: re-asserts foveation, keeps the game in
+   * the frame it started in across a recenter, and returns the viewer pose in that frame.
+   */
   update(frame?: XRFrame): XRViewerPose | null;
   subscribe(listener: XrStateListener): () => void;
   dispose(): void;
@@ -175,6 +186,9 @@ export function createXrSessionManager(options: XrSessionManagerOptions): XrSess
   let pending: Promise<boolean> | null = null;
   let negotiation: Promise<number | null> = Promise.resolve(null);
   let detachFrameRate: (() => void) | null = null;
+  /** Offset of the headset's reference space that holds the game's frame after a recenter. */
+  let reference: XRReferenceSpace | null = null;
+  const worldLock = createWorldLock();
 
   let state: XrManagerState = {
     supported: null,
@@ -189,6 +203,7 @@ export function createXrSessionManager(options: XrSessionManagerOptions): XrSess
     supportedFrameRates: [],
     frameRateError: null,
     enabledFeatures: [],
+    referenceRebases: 0,
   };
 
   function setState(patch: Partial<XrManagerState>): void {
@@ -250,12 +265,15 @@ export function createXrSessionManager(options: XrSessionManagerOptions): XrSess
       };
       session.addEventListener('frameratechange', onFrameRateChange);
       detachFrameRate = () => session.removeEventListener('frameratechange', onFrameRateChange);
+      reference = null;
+      worldLock.reset();
       setState({
         status: 'presenting',
         presenting: true,
         error: null,
         appliedFramebufferScale: state.framebufferScale,
         enabledFeatures: [...core.features],
+        referenceRebases: 0,
       });
       negotiation = negotiateFrameRate(session);
       options.onStart?.(session);
@@ -263,6 +281,8 @@ export function createXrSessionManager(options: XrSessionManagerOptions): XrSess
     onEnd() {
       detachFrameRate?.();
       detachFrameRate = null;
+      reference = null;
+      worldLock.reset();
       setState({
         status: state.status === 'error' ? 'error' : 'idle',
         presenting: false,
@@ -306,7 +326,7 @@ export function createXrSessionManager(options: XrSessionManagerOptions): XrSess
       return core.session;
     },
     get reference() {
-      return core.reference;
+      return reference ?? core.reference;
     },
     get presenting() {
       return core.presenting;
@@ -348,7 +368,18 @@ export function createXrSessionManager(options: XrSessionManagerOptions): XrSess
       if (!disposed && core.presenting && frame && !core.reference) {
         renderer.xr.setFoveation(state.foveation);
       }
-      return core.update(frame);
+      const active = reference ?? core.reference;
+      if (!disposed && core.presenting && frame && active) {
+        const rebased = worldLock.reconcile(frame, active);
+        if (rebased && rebased !== active) {
+          reference = rebased;
+          renderer.xr.setReferenceSpace(rebased);
+          setState({ referenceRebases: state.referenceRebases + 1 });
+        }
+      }
+      const viewer = core.update(frame);
+      // The toolkit reads the viewer in the headset's own space, which a recenter has moved.
+      return reference && frame ? (frame.getViewerPose(reference) ?? viewer) : viewer;
     },
     subscribe(listener) {
       listeners.add(listener);

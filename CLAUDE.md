@@ -31,7 +31,7 @@ Hard dependency rule: `src/core/`, `src/content/`, `src/sim/`, `src/nav/` are pu
 - `src/nav/` — navigation graph over scanned room surfaces; rebuilt only at explicit gates (e.g. Lock Core), never per scan event (per-scan rebuilds froze Quest calibration at ~1.3 s/rebuild).
 - `src/content/` — deterministic balance data: turrets, enemies, waves, portal spec.
 - `src/render/` + `src/mr/` — blockout renderer; room scan, occlusion, shadow catchers, virtual room surfaces.
-- `src/xr/` — WebXR session, Core calibration, turret placement, radial controls. `src/desktop/` — desktop parity shell and controls.
+- `src/xr/` — WebXR session, Core calibration, turret placement, radial controls. The session manager keeps every pose in the frame the session started in across a headset recenter (`world-lock.ts`), and the Core and portal anchors stay where they were at Lock Core, because the mission is built from them. `src/desktop/` — desktop parity shell and controls.
 - `src/ui/` — HUD/overlays (troika text). `src/perf/` — perf HUD + 1-second-bin recorder backing the FPS-floor gate. `src/settings/` + `src/persist/` — settings and IndexedDB persistence.
 - `src/main.ts` is the composition root wiring every controller; unit tests mirror modules in `tests/` (vitest, happy-dom); XR verification is scripted IWER walks under `scripts/xr-emu/`.
 - Assets flow `assets-source/` → `blender/` generators → `make model-check` → promotion into `public/assets/` (`scripts/prepare-assets.ts` runs on every dev/build).
