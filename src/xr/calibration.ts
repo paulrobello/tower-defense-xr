@@ -1667,7 +1667,8 @@ export function createCalibrationController(
       { position: localPos },
       {
         onUpdate(updated) {
-          if (!updated.tracked) return;
+          // After Lock Core the mission is built from these anchors, so they stay where it has them.
+          if (!updated.tracked || locked) return;
           const nextPos: Vec3 = {
             x: updated.worldPosition.x,
             y: updated.worldPosition.y,
@@ -1765,7 +1766,8 @@ export function createCalibrationController(
         explicitPlayArc = next.playArc;
         if (playArc !== next.playArc) {
           playArc = next.playArc;
-          recomputePortals();
+          // The mission's portals stay where it built them; the arc alone changes.
+          if (!locked) recomputePortals();
           updatePreviewAndNotify();
         }
       }),

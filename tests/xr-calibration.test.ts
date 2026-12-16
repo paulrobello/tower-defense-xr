@@ -742,3 +742,118 @@ describe('Core relocation, ActionBus integration, and Three.js hologram preview 
     preview.dispose();
   });
 });
+
+describe('Anchors after Lock Core', () => {
+  // The mission is built from the anchors at lock time, so nothing may move them afterwards: the
+  // occlusion apertures are cut from them, while the portals are drawn where the mission has them.
+  const floor = (height: number, revision: number): RoomSurface => ({
+    ...makeRectSurface({
+      id: 'floor-main',
+      semanticLabel: 'floor',
+      orientation: 'horizontal',
+      center: new THREE.Vector3(0, height, -1),
+      normal: new THREE.Vector3(0, 1, 0),
+      right: new THREE.Vector3(1, 0, 0),
+      width: 8,
+      depth: 8,
+    }),
+    revision,
+  });
+  const frontWall = makeRectSurface({
+    id: 'wall-front',
+    semanticLabel: 'wall',
+    orientation: 'vertical',
+    center: new THREE.Vector3(0, 1.3, -4.3),
+    normal: new THREE.Vector3(0, 0, 1),
+    right: new THREE.Vector3(1, 0, 0),
+    width: 6,
+    depth: 2.6,
+  });
+  // Behind the player, so it only hosts a portal in the full arc.
+  const backWall = makeRectSurface({
+    id: 'wall-back',
+    semanticLabel: 'wall',
+    orientation: 'vertical',
+    center: new THREE.Vector3(0, 1.3, 2.6),
+    normal: new THREE.Vector3(0, 0, -1),
+    right: new THREE.Vector3(-1, 0, 0),
+    width: 6,
+    depth: 2.6,
+  });
+  const anchorsSignature = (
+    anchors: readonly { id: string; position: { x: number; y: number; z: number } }[],
+  ): string =>
+    anchors
+      .map(
+        (portal) =>
+          `${portal.id}:${portal.position.x.toFixed(3)},${portal.position.y.toFixed(3)},${portal.position.z.toFixed(3)}`,
+      )
+      .join('|');
+
+  it('keeps the Core and the portal anchors the mission was built from', () => {
+    let surfaces: readonly RoomSurface[] = [floor(0, 1), frontWall, backWall];
+    const roomModel = createRoomSurfaceModel({
+      initialMode: 'virtual-fallback',
+      virtualSurfacesProvider: () => surfaces,
+    });
+    const settingsStore = createSettingsStore({
+      adapter: createMemoryStorageAdapter(),
+      storage: null,
+      search: '',
+    });
+    const controller = createCalibrationController({
+      roomModel,
+      settingsStore,
+      gameState: createGameStateMachine({ initial: 'calibrate' }),
+      initialHeadsetPose: { position: { x: 0, y: 1.65, z: 0 }, yaw: 0 },
+    });
+    controller.setPlayArc('front-180');
+    expect(controller.isValid).toBe(true);
+    expect(controller.portalAnchors.some((portal) => portal.surfaceId === 'wall-back')).toBe(false);
+    expect(controller.confirmLockCore()).toBe(true);
+    const lockedCore = { ...controller.coreAnchor.position };
+    const lockedAnchors = anchorsSignature(controller.portalAnchors);
+
+    // A later scan revision lifts the floor 3 cm. Only a different surface set reaches the anchor.
+    surfaces = [floor(0.03, 2), frontWall, backWall];
+    roomModel.activateVirtualFallback();
+    expect(controller.coreAnchor.position).toEqual(lockedCore);
+    expect(anchorsSignature(controller.portalAnchors)).toBe(lockedAnchors);
+
+    // The HUD offers the play arc during a mission. The back wall must not take a portal now.
+    settingsStore.set('playArc', 'full-360');
+    expect(controller.playArc).toBe('full-360');
+    expect(anchorsSignature(controller.portalAnchors)).toBe(lockedAnchors);
+    expect(controller.coreAnchor.position).toEqual(lockedCore);
+
+    controller.dispose();
+  });
+
+  it('moves the anchors with the floor and the play arc again once calibration restarts', () => {
+    let surfaces: readonly RoomSurface[] = [floor(0, 1), frontWall, backWall];
+    const roomModel = createRoomSurfaceModel({
+      initialMode: 'virtual-fallback',
+      virtualSurfacesProvider: () => surfaces,
+    });
+    const gameState = createGameStateMachine({ initial: 'calibrate' });
+    const controller = createCalibrationController({
+      roomModel,
+      gameState,
+      initialHeadsetPose: { position: { x: 0, y: 1.65, z: 0 }, yaw: 0 },
+    });
+    controller.setPlayArc('front-180');
+    expect(controller.confirmLockCore()).toBe(true);
+    const lockedAnchors = anchorsSignature(controller.portalAnchors);
+
+    gameState.transition('calibrate', 'restart');
+    surfaces = [floor(0.03, 2), frontWall, backWall];
+    roomModel.activateVirtualFallback();
+    controller.setPlayArc('full-360');
+    expect(controller.locked).toBe(false);
+    expect(controller.coreAnchor.position.y).toBeCloseTo(0.03, 5);
+    expect(anchorsSignature(controller.portalAnchors)).not.toBe(lockedAnchors);
+    expect(controller.portalAnchors.some((portal) => portal.surfaceId === 'wall-back')).toBe(true);
+
+    controller.dispose();
+  });
+});
